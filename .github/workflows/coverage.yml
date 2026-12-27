@@ -1,0 +1,92 @@
+name: Coverage
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coverage-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-coverage:
+    name: Go coverage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run Go tests with coverage
+        run: go test -race -coverprofile=go-coverage.out ./...
+
+      - name: Report Go coverage
+        run: |
+          go tool cover -func=go-coverage.out
+          total="$(go tool cover -func=go-coverage.out | awk '/^total:/ {print $NF}')"
+          {
+            echo "## Go coverage"
+            echo ""
+            echo "Total statement coverage: **${total}**"
+            echo ""
+            echo '```text'
+            go tool cover -func=go-coverage.out
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Go coverage profile
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-coverage
+          path: go-coverage.out
+          if-no-files-found: error
+
+  python-coverage:
+    name: Python coverage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install coverage
+        run: python -m pip install "coverage==7.18.1"
+
+      - name: Run Python tests with coverage
+        run: PYTHONPATH=src python -m coverage run --source=src -m unittest discover -s tests
+
+      - name: Report Python coverage
+        run: |
+          python -m coverage report -m
+          python -m coverage xml -o coverage.xml
+          total="$(python -m coverage report | awk '/^TOTAL/ {print $NF}')"
+          {
+            echo "## Python coverage"
+            echo ""
+            echo "Total coverage: **${total}**"
+            echo ""
+            echo '```text'
+            python -m coverage report -m
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Python coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-coverage
+          path: coverage.xml
+          if-no-files-found: error
