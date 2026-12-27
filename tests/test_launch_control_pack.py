@@ -13,19 +13,43 @@ ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 ADDRESS_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
 
 
+def _csv_data_lines(path: Path) -> list[str]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [line for line in lines if line.strip() and not line.lstrip().startswith("#")]
+
+
 def _read_csv(path: Path) -> list[dict[str, str]]:
-    with path.open(newline="", encoding="utf-8") as fh:
-        reader = csv.DictReader(fh)
-        return list(reader)
+    reader = csv.DictReader(_csv_data_lines(path))
+    return list(reader)
 
 
 def _read_csv_header(path: Path) -> list[str]:
-    with path.open(newline="", encoding="utf-8") as fh:
-        reader = csv.reader(fh)
-        return next(reader)
+    reader = csv.reader(_csv_data_lines(path))
+    return next(reader)
 
 
 class LaunchControlPackTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not PACK_ROOT.exists():
+            raise FileNotFoundError(f"Launch Control pack not found at {PACK_ROOT}")
+
+    def test_csv_templates_include_sample_data_warnings(self) -> None:
+        for filename in (
+            "allowlist.csv",
+            "vesting_beneficiaries.csv",
+            "support_macros.csv",
+            "incident_log.csv",
+        ):
+            csv_path = PACK_ROOT / "templates" / filename
+            with self.subTest(template=filename):
+                lines = csv_path.read_text(encoding="utf-8").splitlines()
+                comments = [line for line in lines if line.lstrip().startswith("#")]
+                self.assertTrue(comments, f"{filename} should include a warning comment")
+                joined = "\n".join(comments).lower()
+                self.assertIn("warning", joined)
+                self.assertIn("production", joined)
+
     def test_manifest_references_existing_files(self) -> None:
         manifest_path = PACK_ROOT / "manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
