@@ -726,6 +726,86 @@ func (n *Node) HTTPHandler() http.Handler {
 		}
 	})
 
+	mux.HandleFunc("/params", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeRPCError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		snap := n.StateSnapshot()
+		var treasuryBal uint64
+		if acc, ok := snap.Accounts[TreasuryAddress]; ok {
+			treasuryBal = acc.Balance
+		}
+		writeRPCJSON(w, http.StatusOK, map[string]any{
+			"chain_id":             snap.ChainID,
+			"base_denom":           snap.BaseDenom,
+			"paused":               snap.Paused,
+			"proposal_bond":        snap.ProposalBond,
+			"min_self_bond":        snap.MinSelfBond,
+			"min_auditor_bond":     snap.MinAuditorBond,
+			"appeal_window_blocks": snap.AppealWindowBlocks,
+			"fee_split_bps":        snap.FeeSplitBps,
+			"treasury_address":     TreasuryAddress,
+			"treasury_balance":     treasuryBal,
+			"treasury_spends":      snap.TreasurySpends,
+		})
+	})
+
+	mux.HandleFunc("/gov/signers", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeRPCError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		snap := n.StateSnapshot()
+		writeRPCJSON(w, http.StatusOK, map[string]any{
+			"signer_epoch":         snap.SignerEpoch,
+			"active_signers":       snap.ActiveSigners,
+			"signer_policy_digest": snap.SignerPolicyDigest,
+			"rotations":            snap.SignerRotations,
+		})
+	})
+
+	mux.HandleFunc("/registry/services", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeRPCError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		snap := n.StateSnapshot()
+		if id := strings.TrimSpace(r.URL.Query().Get("id")); id != "" {
+			svc, ok := snap.Services[id]
+			if !ok {
+				writeRPCError(w, http.StatusNotFound, fmt.Sprintf("service %q not found", id))
+				return
+			}
+			writeRPCJSON(w, http.StatusOK, svc)
+			return
+		}
+		services := make([]ServiceRecord, 0, len(snap.Services))
+		for _, svc := range snap.Services {
+			services = append(services, *svc)
+		}
+		sort.Slice(services, func(i, j int) bool { return services[i].ServiceID < services[j].ServiceID })
+		writeRPCJSON(w, http.StatusOK, map[string]any{"services": services})
+	})
+
+	mux.HandleFunc("/registry/releases", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeRPCError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		snap := n.StateSnapshot()
+		filterSvc := strings.TrimSpace(r.URL.Query().Get("service_id"))
+		releases := make([]ReleaseRecord, 0, len(snap.Releases))
+		for _, rel := range snap.Releases {
+			if filterSvc != "" && rel.ServiceID != filterSvc {
+				continue
+			}
+			releases = append(releases, *rel)
+		}
+		sort.Slice(releases, func(i, j int) bool { return releases[i].Key < releases[j].Key })
+		writeRPCJSON(w, http.StatusOK, map[string]any{"releases": releases})
+	})
+
 	mux.HandleFunc("/verify", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			writeRPCError(w, http.StatusMethodNotAllowed, "method not allowed")

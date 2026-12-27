@@ -214,7 +214,7 @@ func runNode(args []string) error {
 
 func runTx(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: 0aid tx <transfer|validator-update|gov-propose|gov-vote|gov-tally|attest> [flags]")
+		return errors.New("usage: 0aid tx <transfer|validator-update|gov-propose|gov-vote|gov-tally|gov-execute|attest|appeal-attestation|finalize-attestation|resolve-appeal|register-service|propose-release|activate-release|retire-service> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("tx "+sub, flag.ContinueOnError)
@@ -227,29 +227,44 @@ func runTx(args []string) error {
 	out := fs.String("out", "", "optional path to write signed tx json")
 
 	var (
-		to             *string
-		amount         *uint64
-		memo           *string
-		valID          *string
-		moniker        *string
-		pubKey         *string
-		votingPower    *uint64
-		selfBond       *uint64
-		active         *bool
-		title          *string
-		description    *string
-		category       *string
-		house          *string
-		deposit        *uint64
-		proposalID     *uint64
-		option         *string
-		attestationID  *string
-		serviceID      *string
-		releaseVersion *string
-		artifactDigest *string
-		verdict        *string
-		notes          *string
-		bond           *uint64
+		to                  *string
+		amount              *uint64
+		memo                *string
+		valID               *string
+		moniker             *string
+		pubKey              *string
+		votingPower         *uint64
+		selfBond            *uint64
+		active              *bool
+		title               *string
+		description         *string
+		category            *string
+		house               *string
+		deposit             *uint64
+		proposalID          *uint64
+		option              *string
+		attestationID       *string
+		serviceID           *string
+		releaseVersion      *string
+		artifactDigest      *string
+		verdict             *string
+		notes               *string
+		bond                *uint64
+		actionType          *string
+		paramProposalBond   *uint64
+		paramMinSelfBond    *uint64
+		paramMinAuditorBond *uint64
+		paramAppealWindow   *uint64
+		recipient           *string
+		reason              *string
+		signersCSV          *string
+		policyDigest        *string
+		receiptID           *string
+		svcName             *string
+		repoURL             *string
+		metadataDigest      *string
+		version             *string
+		uphold              *bool
 	)
 
 	switch sub {
@@ -270,12 +285,50 @@ func runTx(args []string) error {
 		category = fs.String("category", "general", "proposal category")
 		house = fs.String("house", chain.HouseTokenHouse, "governance house (token_house|safety_council)")
 		deposit = fs.Uint64("deposit", chain.DefaultProposalBond, "proposal deposit in base denom")
+		actionType = fs.String("action", "", "optional executable action (param_update|treasury_spend|emergency_pause|emergency_unpause|signer_rotation)")
+		paramProposalBond = fs.Uint64("param-proposal-bond", 0, "param_update: new proposal_bond")
+		paramMinSelfBond = fs.Uint64("param-min-self-bond", 0, "param_update: new min_self_bond")
+		paramMinAuditorBond = fs.Uint64("param-min-auditor-bond", 0, "param_update: new min_auditor_bond")
+		paramAppealWindow = fs.Uint64("param-appeal-window", 0, "param_update: new appeal_window_blocks")
+		recipient = fs.String("recipient", "", "treasury_spend: recipient 0ai1 address")
+		amount = fs.Uint64("amount", 0, "treasury_spend: disbursement amount in base denom")
+		reason = fs.String("reason", "", "treasury_spend: disbursement reason")
+		signersCSV = fs.String("signers", "", "signer_rotation: comma-separated signer IDs")
+		policyDigest = fs.String("policy-digest", "", "signer_rotation: checkpoint signer policy digest")
+		receiptID = fs.String("receipt-id", "", "signer_rotation: rotation receipt ID")
 	case "gov-vote":
 		proposalID = fs.Uint64("proposal-id", 0, "proposal ID")
 		option = fs.String("option", "", "vote option (yes|no|abstain|veto)")
 		house = fs.String("house", "", "governance house (optional)")
 	case "gov-tally":
 		proposalID = fs.Uint64("proposal-id", 0, "proposal ID")
+	case "gov-execute":
+		proposalID = fs.Uint64("proposal-id", 0, "passed proposal ID to execute on-chain")
+	case "register-service":
+		serviceID = fs.String("id", "", "unique governed service ID")
+		svcName = fs.String("name", "", "human-readable service name")
+		repoURL = fs.String("repo-url", "", "optional repository URL")
+		metadataDigest = fs.String("metadata-digest", "", "optional safety metadata digest")
+	case "propose-release":
+		serviceID = fs.String("service", "", "governed service ID")
+		version = fs.String("version", "", "release version")
+		artifactDigest = fs.String("digest", "", "release artifact digest")
+	case "activate-release":
+		serviceID = fs.String("service", "", "governed service ID")
+		version = fs.String("version", "", "release version")
+	case "retire-service":
+		serviceID = fs.String("id", "", "governed service ID")
+		reason = fs.String("reason", "", "retirement reason")
+	case "appeal-attestation":
+		attestationID = fs.String("id", "", "attestation ID to appeal")
+		reason = fs.String("reason", "", "appeal reason")
+		bond = fs.Uint64("bond", chain.DefaultMinAuditorBond, "appeal bond in base denom")
+	case "finalize-attestation":
+		attestationID = fs.String("id", "", "attestation ID to finalize")
+	case "resolve-appeal":
+		attestationID = fs.String("id", "", "appealed attestation ID")
+		uphold = fs.Bool("uphold", false, "true to uphold appeal (revoke attestation), false to reject appeal (finalize)")
+		notes = fs.String("notes", "", "resolution notes")
 	case "attest":
 		attestationID = fs.String("id", "", "unique attestation ID")
 		serviceID = fs.String("service", "", "governed service ID")
@@ -285,7 +338,7 @@ func runTx(args []string) error {
 		notes = fs.String("notes", "", "optional auditor notes")
 		bond = fs.Uint64("bond", chain.DefaultMinAuditorBond, "auditor bond in base denom")
 	default:
-		return errors.New("usage: 0aid tx <transfer|validator-update|gov-propose|gov-vote|gov-tally|attest> [flags]")
+		return errors.New("usage: 0aid tx <transfer|validator-update|gov-propose|gov-vote|gov-tally|gov-execute|attest|appeal-attestation|finalize-attestation|resolve-appeal|register-service|propose-release|activate-release|retire-service> [flags]")
 	}
 
 	if err := fs.Parse(args[1:]); err != nil {
@@ -340,12 +393,41 @@ func runTx(args []string) error {
 		}
 	case "gov-propose":
 		txType = chain.TxTypeGovPropose
+		var action *chain.GovernanceAction
+		if act := strings.TrimSpace(*actionType); act != "" {
+			action = &chain.GovernanceAction{
+				Type:         act,
+				Recipient:    *recipient,
+				Amount:       *amount,
+				Reason:       *reason,
+				Signers:      splitCSV(*signersCSV),
+				PolicyDigest: *policyDigest,
+				ReceiptID:    *receiptID,
+			}
+			if *paramProposalBond > 0 {
+				v := *paramProposalBond
+				action.ProposalBond = &v
+			}
+			if *paramMinSelfBond > 0 {
+				v := *paramMinSelfBond
+				action.MinSelfBond = &v
+			}
+			if *paramMinAuditorBond > 0 {
+				v := *paramMinAuditorBond
+				action.MinAuditorBond = &v
+			}
+			if *paramAppealWindow > 0 {
+				v := *paramAppealWindow
+				action.AppealWindowBlocks = &v
+			}
+		}
 		payload = chain.GovProposePayload{
 			Title:       *title,
 			Description: *description,
 			Category:    *category,
 			House:       *house,
 			Deposit:     *deposit,
+			Action:      action,
 		}
 	case "gov-vote":
 		txType = chain.TxTypeGovVote
@@ -357,6 +439,55 @@ func runTx(args []string) error {
 	case "gov-tally":
 		txType = chain.TxTypeGovTally
 		payload = chain.GovTallyPayload{ProposalID: *proposalID}
+	case "gov-execute":
+		txType = chain.TxTypeGovExecute
+		payload = chain.GovExecutePayload{ProposalID: *proposalID}
+	case "register-service":
+		txType = chain.TxTypeRegisterService
+		payload = chain.RegisterServicePayload{
+			ServiceID:      *serviceID,
+			Name:           *svcName,
+			RepoURL:        *repoURL,
+			MetadataDigest: *metadataDigest,
+		}
+	case "propose-release":
+		txType = chain.TxTypeProposeRelease
+		payload = chain.ProposeReleasePayload{
+			ServiceID:      *serviceID,
+			Version:        *version,
+			ArtifactDigest: *artifactDigest,
+		}
+	case "activate-release":
+		txType = chain.TxTypeActivateRelease
+		payload = chain.ActivateReleasePayload{
+			ServiceID: *serviceID,
+			Version:   *version,
+		}
+	case "retire-service":
+		txType = chain.TxTypeRetireService
+		payload = chain.RetireServicePayload{
+			ServiceID: *serviceID,
+			Reason:    *reason,
+		}
+	case "appeal-attestation":
+		txType = chain.TxTypeAppealAttestation
+		payload = chain.AppealAttestationPayload{
+			AttestationID: *attestationID,
+			Reason:        *reason,
+			Bond:          *bond,
+		}
+	case "finalize-attestation":
+		txType = chain.TxTypeFinalizeAttestation
+		payload = chain.FinalizeAttestationPayload{
+			AttestationID: *attestationID,
+		}
+	case "resolve-appeal":
+		txType = chain.TxTypeResolveAppeal
+		payload = chain.ResolveAppealPayload{
+			AttestationID:   *attestationID,
+			Uphold:          *uphold,
+			ResolutionNotes: *notes,
+		}
 	case "attest":
 		txType = chain.TxTypeAttestationSubmit
 		payload = chain.AttestationSubmitPayload{
