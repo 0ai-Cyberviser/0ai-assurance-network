@@ -1,3 +1,5 @@
+# WARNING: This is a template only - replace sample values before production use
+# DO NOT use sample rows in live deployments
 macro_id,category,title,message_template,escalation_path
 M01,wallet,Wrong Network,"Please switch your wallet to Base Mainnet (Chain ID 8453), refresh, and retry mint.","Support L2 -> Eng On-call"
 M02,transaction,Pending Tx,"Your transaction is pending. Do not submit duplicates yet. Check explorer and wait for confirmation.","Support L1 -> Ops"

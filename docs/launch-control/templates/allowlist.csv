@@ -1,3 +1,5 @@
+# WARNING: Replace all sample addresses before production use
+# These are template values only - DO NOT use in live deployments
 wallet_address,max_mint,tier,notes
 0x1111111111111111111111111111111111111111,2,gold,partner
 0x2222222222222222222222222222222222222222,2,standard,community
