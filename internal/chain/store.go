@@ -234,15 +234,42 @@ func ReplayAndVerify(home string) (*ChainState, []Block, *VerifyReport, error) {
 		return nil, nil, nil, errors.New("block log is empty (missing genesis block 0)")
 	}
 
-	state, err := NewStateFromGenesis(genesis)
-	if err != nil {
-		return nil, nil, nil, err
+	var state *ChainState
+	var startIdx int
+	var baseHeight uint64
+	var prevHash string
+	txCount := 0
+
+	if _, statErr := os.Stat(st.SnapshotAnchorPath()); statErr == nil {
+		anchor, err := LoadSnapshotFile(st.SnapshotAnchorPath())
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("load snapshot anchor: %w", err)
+		}
+		if err := VerifySnapshot(anchor, genesis.ChainID, anchor.GenesisHash); err != nil {
+			return nil, nil, nil, fmt.Errorf("verify snapshot anchor: %w", err)
+		}
+		if blocks[0].Header.Height != anchor.Height || blocks[0].Hash != anchor.BlockHash {
+			return nil, nil, nil, fmt.Errorf("block log start (%d/%s) does not match snapshot anchor (%d/%s)",
+				blocks[0].Header.Height, blocks[0].Hash, anchor.Height, anchor.BlockHash)
+		}
+		state = anchor.State.Clone()
+		state.Height = anchor.Height
+		state.LastBlockHash = anchor.BlockHash
+		baseHeight = anchor.Height
+		prevHash = anchor.BlockHash
+		startIdx = 1
+	} else {
+		state, err = NewStateFromGenesis(genesis)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		prevHash = ZeroHash
+		startIdx = 0
 	}
 
-	txCount := 0
-	prevHash := ZeroHash
-	for i, b := range blocks {
-		expectedHeight := uint64(i)
+	for i := startIdx; i < len(blocks); i++ {
+		b := blocks[i]
+		expectedHeight := baseHeight + uint64(i)
 		if b.Header.Height != expectedHeight {
 			return nil, nil, nil, fmt.Errorf("block height gap/mismatch at index %d: got %d, expected %d", i, b.Header.Height, expectedHeight)
 		}
@@ -344,4 +371,15 @@ func writeJSONAtomic(path string, value any, mode os.FileMode) error {
 		return err
 	}
 	return os.Rename(tmpPath, clean)
+}
+
+// LoadGenesisHash returns the chain's genesis block hash, honoring snapshot_anchor.json for state-synced nodes.
+func (st *Store) LoadGenesisHash(blocks []Block) string {
+	if anchor, err := LoadSnapshotFile(st.SnapshotAnchorPath()); err == nil && anchor.GenesisHash != "" {
+		return anchor.GenesisHash
+	}
+	if len(blocks) > 0 {
+		return blocks[0].Hash
+	}
+	return ZeroHash
 }

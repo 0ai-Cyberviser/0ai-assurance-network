@@ -77,7 +77,7 @@ func runKeys(args []string) error {
 
 func runNode(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: 0aid node <init|start|status|verify> [flags]")
+		return errors.New("usage: 0aid node <init|start|status|verify|snapshot|sync-snapshot> [flags]")
 	}
 	switch args[0] {
 	case "init":
@@ -130,6 +130,7 @@ func runNode(args []string) error {
 		home := fs.String("home", "", "chain data directory")
 		rpcAddr := fs.String("rpc-addr", "127.0.0.1:26657", "HTTP JSON-RPC listen address")
 		p2pListen := fs.String("p2p-listen", "", "optional dedicated HTTP P2P listen address (defaults to sharing --rpc-addr)")
+		metricsListen := fs.String("metrics-listen", "", "optional dedicated Prometheus /metrics listen address (e.g. 127.0.0.1:26660)")
 		p2pURL := fs.String("p2p-url", "", "advertised P2P URL (defaults to http://<p2p-listen> or http://<rpc-addr>)")
 		peersCSV := fs.String("peers", "", "comma-separated persistent peer P2P URLs")
 		seedsCSV := fs.String("seeds", "", "comma-separated seed node P2P URLs")
@@ -148,12 +149,13 @@ func runNode(args []string) error {
 		defer stop()
 
 		return node.ServeWithOptions(ctx, chain.ServeOptions{
-			RPCAddr:   *rpcAddr,
-			P2PAddr:   *p2pListen,
-			P2PURL:    *p2pURL,
-			Peers:     splitCSV(*peersCSV),
-			Seeds:     splitCSV(*seedsCSV),
-			BlockTime: *blockTime,
+			RPCAddr:     *rpcAddr,
+			P2PAddr:     *p2pListen,
+			MetricsAddr: *metricsListen,
+			P2PURL:      *p2pURL,
+			Peers:       splitCSV(*peersCSV),
+			Seeds:       splitCSV(*seedsCSV),
+			BlockTime:   *blockTime,
 			OnListen: func(rAddr net.Addr, pAddr net.Addr) {
 				st, _ := node.Status()
 				p2pInfo := "shared"
@@ -207,8 +209,63 @@ func runNode(args []string) error {
 		}
 		return printJSON(report)
 
+	case "snapshot":
+		return runNodeSnapshot(args[1:])
+
+	case "sync-snapshot":
+		fs := flag.NewFlagSet("node sync-snapshot", flag.ContinueOnError)
+		rpc := fs.String("rpc", "", "live peer RPC base URL (e.g. http://127.0.0.1:26657)")
+		home := fs.String("home", "", "new local node data directory to bootstrap")
+		heightFlag := fs.Int64("height", -1, "optional specific snapshot height (-1 for latest)")
+		keyPath := fs.String("key", "", "optional existing Ed25519 key file for this node")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*rpc) == "" || strings.TrimSpace(*home) == "" {
+			return errors.New("node sync-snapshot requires --rpc and --home")
+		}
+		var genesis chain.GenesisConfig
+		if err := rpcGetJSON(*rpc, "/genesis", &genesis); err != nil {
+			return fmt.Errorf("fetch genesis from %s: %w", *rpc, err)
+		}
+		snapPath := "/snapshot"
+		if *heightFlag >= 0 {
+			snapPath = fmt.Sprintf("/snapshot?height=%d", *heightFlag)
+		}
+		var snap chain.StateSnapshot
+		if err := rpcGetJSON(*rpc, snapPath, &snap); err != nil {
+			return fmt.Errorf("fetch snapshot from %s: %w", *rpc, err)
+		}
+		if err := chain.VerifySnapshot(snap, genesis.ChainID, snap.GenesisHash); err != nil {
+			return fmt.Errorf("snapshot cryptographic verification failed: %w", err)
+		}
+		var kp chain.KeyPair
+		var err error
+		if strings.TrimSpace(*keyPath) != "" {
+			kp, err = chain.LoadKeyFile(*keyPath)
+		} else {
+			kp, err = chain.GenerateKeyPair("state-synced-node")
+		}
+		if err != nil {
+			return err
+		}
+		st, err := chain.RestoreSnapshot(*home, genesis, snap, kp)
+		if err != nil {
+			return err
+		}
+		return printJSON(map[string]any{
+			"synced":        true,
+			"home":          st.Home,
+			"chain_id":      snap.ChainID,
+			"height":        snap.Height,
+			"block_hash":    snap.BlockHash,
+			"state_root":    snap.StateRoot,
+			"snapshot_hash": snap.SnapshotHash,
+			"node_address":  kp.Address,
+		})
+
 	default:
-		return errors.New("usage: 0aid node <init|start|status|verify> [flags]")
+		return errors.New("usage: 0aid node <init|start|status|verify|snapshot|sync-snapshot> [flags]")
 	}
 }
 
@@ -591,4 +648,120 @@ func splitCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+func runNodeSnapshot(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: 0aid node snapshot <create|verify|restore> [flags]")
+	}
+	switch args[0] {
+	case "create":
+		fs := flag.NewFlagSet("node snapshot create", flag.ContinueOnError)
+		home := fs.String("home", "", "chain data directory")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*home) == "" {
+			return errors.New("node snapshot create requires --home")
+		}
+		node, err := chain.OpenNode(*home)
+		if err != nil {
+			return err
+		}
+		snap, path, err := node.CreateAndSaveSnapshot()
+		if err != nil {
+			return err
+		}
+		return printJSON(map[string]any{
+			"created":       true,
+			"height":        snap.Height,
+			"block_hash":    snap.BlockHash,
+			"state_root":    snap.StateRoot,
+			"snapshot_hash": snap.SnapshotHash,
+			"signer":        snap.SignerAddress,
+			"path":          path,
+		})
+
+	case "verify":
+		fs := flag.NewFlagSet("node snapshot verify", flag.ContinueOnError)
+		file := fs.String("file", "", "snapshot json file path")
+		genesisPath := fs.String("genesis", "", "optional genesis.json path to verify chain_id")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*file) == "" {
+			return errors.New("node snapshot verify requires --file")
+		}
+		snap, err := chain.LoadSnapshotFile(*file)
+		if err != nil {
+			return err
+		}
+		expectedChainID := ""
+		if strings.TrimSpace(*genesisPath) != "" {
+			var g chain.GenesisConfig
+			if err := readJSONFile(*genesisPath, &g); err != nil {
+				return err
+			}
+			expectedChainID = g.ChainID
+		}
+		if err := chain.VerifySnapshot(snap, expectedChainID, ""); err != nil {
+			return err
+		}
+		return printJSON(map[string]any{
+			"valid":         true,
+			"chain_id":      snap.ChainID,
+			"height":        snap.Height,
+			"block_hash":    snap.BlockHash,
+			"state_root":    snap.StateRoot,
+			"snapshot_hash": snap.SnapshotHash,
+			"signer":        snap.SignerAddress,
+		})
+
+	case "restore":
+		fs := flag.NewFlagSet("node snapshot restore", flag.ContinueOnError)
+		file := fs.String("file", "", "snapshot json file path")
+		home := fs.String("home", "", "new local node data directory")
+		genesisPath := fs.String("genesis", "", "genesis.json file path")
+		keyPath := fs.String("key", "", "optional existing Ed25519 key file")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*file) == "" || strings.TrimSpace(*home) == "" || strings.TrimSpace(*genesisPath) == "" {
+			return errors.New("node snapshot restore requires --file, --home, and --genesis")
+		}
+		snap, err := chain.LoadSnapshotFile(*file)
+		if err != nil {
+			return err
+		}
+		var g chain.GenesisConfig
+		if err := readJSONFile(*genesisPath, &g); err != nil {
+			return err
+		}
+		var kp chain.KeyPair
+		if strings.TrimSpace(*keyPath) != "" {
+			kp, err = chain.LoadKeyFile(*keyPath)
+		} else {
+			kp, err = chain.GenerateKeyPair("restored-node")
+		}
+		if err != nil {
+			return err
+		}
+		st, err := chain.RestoreSnapshot(*home, g, snap, kp)
+		if err != nil {
+			return err
+		}
+		return printJSON(map[string]any{
+			"restored":      true,
+			"home":          st.Home,
+			"chain_id":      snap.ChainID,
+			"height":        snap.Height,
+			"block_hash":    snap.BlockHash,
+			"state_root":    snap.StateRoot,
+			"snapshot_hash": snap.SnapshotHash,
+			"node_address":  kp.Address,
+		})
+
+	default:
+		return errors.New("usage: 0aid node snapshot <create|verify|restore> [flags]")
+	}
 }

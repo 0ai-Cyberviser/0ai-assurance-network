@@ -563,16 +563,16 @@ func (n *Node) registerP2PRoutes(mux *http.ServeMux) {
 		}
 
 		n.mu.RLock()
-		total := uint64(len(n.blocks))
 		tip := n.state.Height
 		var out []Block
-		if from < total {
-			end := from + uint64(limit)
-			if end > total {
-				end = total
+		if from >= n.baseHeight && from <= tip && len(n.blocks) > 0 {
+			startIdx := from - n.baseHeight
+			endIdx := startIdx + uint64(limit)
+			if endIdx > uint64(len(n.blocks)) {
+				endIdx = uint64(len(n.blocks))
 			}
-			out = make([]Block, end-from)
-			copy(out, n.blocks[from:end])
+			out = make([]Block, endIdx-startIdx)
+			copy(out, n.blocks[startIdx:endIdx])
 		} else {
 			out = []Block{}
 		}
