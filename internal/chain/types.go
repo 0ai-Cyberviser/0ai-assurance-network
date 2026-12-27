@@ -111,33 +111,44 @@ type TallyResult struct {
 
 // Proposal represents an on-chain governance proposal.
 type Proposal struct {
-	ID            uint64                `json:"id"`
-	Proposer      string                `json:"proposer"`
-	Title         string                `json:"title"`
-	Description   string                `json:"description"`
-	Category      string                `json:"category"`
-	House         string                `json:"house"`
-	Deposit       uint64                `json:"deposit"`
-	Status        string                `json:"status"`
-	CreatedHeight uint64                `json:"created_height"`
-	TalliedHeight uint64                `json:"tallied_height,omitempty"`
-	Votes         map[string]VoteRecord `json:"votes"`
-	Tally         TallyResult           `json:"tally"`
+	ID             uint64                `json:"id"`
+	Proposer       string                `json:"proposer"`
+	Title          string                `json:"title"`
+	Description    string                `json:"description"`
+	Category       string                `json:"category"`
+	House          string                `json:"house"`
+	Deposit        uint64                `json:"deposit"`
+	Status         string                `json:"status"`
+	CreatedHeight  uint64                `json:"created_height"`
+	TalliedHeight  uint64                `json:"tallied_height,omitempty"`
+	Action         *GovernanceAction     `json:"action,omitempty"`
+	Executed       bool                  `json:"executed,omitempty"`
+	ExecutedHeight uint64                `json:"executed_height,omitempty"`
+	ExecutionNote  string                `json:"execution_note,omitempty"`
+	Votes          map[string]VoteRecord `json:"votes"`
+	Tally          TallyResult           `json:"tally"`
 }
 
 // Attestation records a 0AI assurance attestation receipt on-chain.
 type Attestation struct {
-	ID             string `json:"id"`
-	ServiceID      string `json:"service_id"`
-	ReleaseVersion string `json:"release_version"`
-	ArtifactDigest string `json:"artifact_digest"`
-	Auditor        string `json:"auditor"`
-	Verdict        string `json:"verdict"`
-	Notes          string `json:"notes,omitempty"`
-	Bond           uint64 `json:"bond"`
-	Height         uint64 `json:"height"`
-	TxHash         string `json:"tx_hash"`
-	RecordedAt     string `json:"recorded_at"`
+	ID                   string `json:"id"`
+	ServiceID            string `json:"service_id"`
+	ReleaseVersion       string `json:"release_version"`
+	ArtifactDigest       string `json:"artifact_digest"`
+	Auditor              string `json:"auditor"`
+	Verdict              string `json:"verdict"`
+	Notes                string `json:"notes,omitempty"`
+	Bond                 uint64 `json:"bond"`
+	Status               string `json:"status"`
+	AppealDeadlineHeight uint64 `json:"appeal_deadline_height"`
+	Appellant            string `json:"appellant,omitempty"`
+	AppealReason         string `json:"appeal_reason,omitempty"`
+	AppealBond           uint64 `json:"appeal_bond,omitempty"`
+	FinalizedHeight      uint64 `json:"finalized_height,omitempty"`
+	ResolutionNotes      string `json:"resolution_notes,omitempty"`
+	Height               uint64 `json:"height"`
+	TxHash               string `json:"tx_hash"`
+	RecordedAt           string `json:"recorded_at"`
 }
 
 // TransferPayload transfers base denom tokens between accounts.
@@ -159,11 +170,12 @@ type ValidatorUpdatePayload struct {
 
 // GovProposePayload submits a new on-chain governance proposal.
 type GovProposePayload struct {
-	Title       string `json:"title"`
-	Description string `json:"description"`
-	Category    string `json:"category,omitempty"`
-	House       string `json:"house,omitempty"`
-	Deposit     uint64 `json:"deposit"`
+	Title       string            `json:"title"`
+	Description string            `json:"description"`
+	Category    string            `json:"category,omitempty"`
+	House       string            `json:"house,omitempty"`
+	Deposit     uint64            `json:"deposit"`
+	Action      *GovernanceAction `json:"action,omitempty"`
 }
 
 // GovVotePayload casts a vote on an active governance proposal.
@@ -417,18 +429,28 @@ func (b Block) VerifyIntegrity() error {
 
 // ChainState holds the deterministic on-chain state at a given block height.
 type ChainState struct {
-	ChainID        string                  `json:"chain_id"`
-	BaseDenom      string                  `json:"base_denom"`
-	Height         uint64                  `json:"height"`
-	LastBlockHash  string                  `json:"last_block_hash"`
-	ProposalBond   uint64                  `json:"proposal_bond"`
-	MinSelfBond    uint64                  `json:"min_self_bond"`
-	MinAuditorBond uint64                  `json:"min_auditor_bond"`
-	NextProposalID uint64                  `json:"next_proposal_id"`
-	Accounts       map[string]*Account     `json:"accounts"`
-	Validators     map[string]*Validator   `json:"validators"`
-	Proposals      map[uint64]*Proposal    `json:"proposals"`
-	Attestations   map[string]*Attestation `json:"attestations"`
+	ChainID            string                    `json:"chain_id"`
+	BaseDenom          string                    `json:"base_denom"`
+	Height             uint64                    `json:"height"`
+	LastBlockHash      string                    `json:"last_block_hash"`
+	Paused             bool                      `json:"paused"`
+	ProposalBond       uint64                    `json:"proposal_bond"`
+	MinSelfBond        uint64                    `json:"min_self_bond"`
+	MinAuditorBond     uint64                    `json:"min_auditor_bond"`
+	AppealWindowBlocks uint64                    `json:"appeal_window_blocks"`
+	FeeSplitBps        map[string]uint64         `json:"fee_split_bps"`
+	NextProposalID     uint64                    `json:"next_proposal_id"`
+	SignerEpoch        uint64                    `json:"signer_epoch"`
+	ActiveSigners      []string                  `json:"active_signers"`
+	SignerPolicyDigest string                    `json:"signer_policy_digest,omitempty"`
+	SignerRotations    []SignerRotationRecord    `json:"signer_rotations"`
+	TreasurySpends     []TreasurySpendRecord     `json:"treasury_spends"`
+	Accounts           map[string]*Account       `json:"accounts"`
+	Validators         map[string]*Validator     `json:"validators"`
+	Proposals          map[uint64]*Proposal      `json:"proposals"`
+	Attestations       map[string]*Attestation   `json:"attestations"`
+	Services           map[string]*ServiceRecord `json:"services"`
+	Releases           map[string]*ReleaseRecord `json:"releases"`
 }
 
 // StateRoot computes a deterministic SHA-256 commitment over the entire ChainState
@@ -474,28 +496,68 @@ func (s *ChainState) StateRoot() (string, error) {
 		attestations = append(attestations, *s.Attestations[k])
 	}
 
+	svcKeys := make([]string, 0, len(s.Services))
+	for k := range s.Services {
+		svcKeys = append(svcKeys, k)
+	}
+	sort.Strings(svcKeys)
+	services := make([]ServiceRecord, 0, len(svcKeys))
+	for _, k := range svcKeys {
+		services = append(services, *s.Services[k])
+	}
+
+	relKeys := make([]string, 0, len(s.Releases))
+	for k := range s.Releases {
+		relKeys = append(relKeys, k)
+	}
+	sort.Strings(relKeys)
+	releases := make([]ReleaseRecord, 0, len(relKeys))
+	for _, k := range relKeys {
+		releases = append(releases, *s.Releases[k])
+	}
+
 	canonical := struct {
-		ChainID        string        `json:"chain_id"`
-		BaseDenom      string        `json:"base_denom"`
-		ProposalBond   uint64        `json:"proposal_bond"`
-		MinSelfBond    uint64        `json:"min_self_bond"`
-		MinAuditorBond uint64        `json:"min_auditor_bond"`
-		NextProposalID uint64        `json:"next_proposal_id"`
-		Accounts       []Account     `json:"accounts"`
-		Validators     []Validator   `json:"validators"`
-		Proposals      []Proposal    `json:"proposals"`
-		Attestations   []Attestation `json:"attestations"`
+		ChainID            string                 `json:"chain_id"`
+		BaseDenom          string                 `json:"base_denom"`
+		Paused             bool                   `json:"paused"`
+		ProposalBond       uint64                 `json:"proposal_bond"`
+		MinSelfBond        uint64                 `json:"min_self_bond"`
+		MinAuditorBond     uint64                 `json:"min_auditor_bond"`
+		AppealWindowBlocks uint64                 `json:"appeal_window_blocks"`
+		FeeSplitBps        map[string]uint64      `json:"fee_split_bps"`
+		NextProposalID     uint64                 `json:"next_proposal_id"`
+		SignerEpoch        uint64                 `json:"signer_epoch"`
+		ActiveSigners      []string               `json:"active_signers"`
+		SignerPolicyDigest string                 `json:"signer_policy_digest,omitempty"`
+		SignerRotations    []SignerRotationRecord `json:"signer_rotations"`
+		TreasurySpends     []TreasurySpendRecord  `json:"treasury_spends"`
+		Accounts           []Account              `json:"accounts"`
+		Validators         []Validator            `json:"validators"`
+		Proposals          []Proposal             `json:"proposals"`
+		Attestations       []Attestation          `json:"attestations"`
+		Services           []ServiceRecord        `json:"services"`
+		Releases           []ReleaseRecord        `json:"releases"`
 	}{
-		ChainID:        s.ChainID,
-		BaseDenom:      s.BaseDenom,
-		ProposalBond:   s.ProposalBond,
-		MinSelfBond:    s.MinSelfBond,
-		MinAuditorBond: s.MinAuditorBond,
-		NextProposalID: s.NextProposalID,
-		Accounts:       accounts,
-		Validators:     validators,
-		Proposals:      proposals,
-		Attestations:   attestations,
+		ChainID:            s.ChainID,
+		BaseDenom:          s.BaseDenom,
+		Paused:             s.Paused,
+		ProposalBond:       s.ProposalBond,
+		MinSelfBond:        s.MinSelfBond,
+		MinAuditorBond:     s.MinAuditorBond,
+		AppealWindowBlocks: s.AppealWindowBlocks,
+		FeeSplitBps:        s.FeeSplitBps,
+		NextProposalID:     s.NextProposalID,
+		SignerEpoch:        s.SignerEpoch,
+		ActiveSigners:      s.ActiveSigners,
+		SignerPolicyDigest: s.SignerPolicyDigest,
+		SignerRotations:    s.SignerRotations,
+		TreasurySpends:     s.TreasurySpends,
+		Accounts:           accounts,
+		Validators:         validators,
+		Proposals:          proposals,
+		Attestations:       attestations,
+		Services:           services,
+		Releases:           releases,
 	}
 	raw, err := CanonicalJSON(canonical)
 	if err != nil {

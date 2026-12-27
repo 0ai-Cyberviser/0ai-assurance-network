@@ -114,18 +114,27 @@ func NewStateFromGenesis(g GenesisConfig) (*ChainState, error) {
 	}
 
 	st := &ChainState{
-		ChainID:        g.ChainID,
-		BaseDenom:      g.BaseDenom,
-		Height:         0,
-		LastBlockHash:  ZeroHash,
-		ProposalBond:   g.ProposalBond,
-		MinSelfBond:    g.MinSelfBond,
-		MinAuditorBond: g.MinAuditorBond,
-		NextProposalID: 1,
-		Accounts:       make(map[string]*Account, len(g.Accounts)+1),
-		Validators:     make(map[string]*Validator, len(g.Validators)),
-		Proposals:      make(map[uint64]*Proposal),
-		Attestations:   make(map[string]*Attestation),
+		ChainID:            g.ChainID,
+		BaseDenom:          g.BaseDenom,
+		Height:             0,
+		LastBlockHash:      ZeroHash,
+		Paused:             false,
+		ProposalBond:       g.ProposalBond,
+		MinSelfBond:        g.MinSelfBond,
+		MinAuditorBond:     g.MinAuditorBond,
+		AppealWindowBlocks: DefaultAppealWindowBlocks,
+		FeeSplitBps:        DefaultFeeSplitBps(),
+		NextProposalID:     1,
+		SignerEpoch:        0,
+		ActiveSigners:      []string{},
+		SignerRotations:    []SignerRotationRecord{},
+		TreasurySpends:     []TreasurySpendRecord{},
+		Accounts:           make(map[string]*Account, len(g.Accounts)+1),
+		Validators:         make(map[string]*Validator, len(g.Validators)),
+		Proposals:          make(map[uint64]*Proposal),
+		Attestations:       make(map[string]*Attestation),
+		Services:           make(map[string]*ServiceRecord),
+		Releases:           make(map[string]*ReleaseRecord),
 	}
 
 	for _, acc := range g.Accounts {
@@ -169,18 +178,44 @@ func NewStateFromGenesis(g GenesisConfig) (*ChainState, error) {
 // Clone returns a deep copy of ChainState for atomic block/tx simulation.
 func (s *ChainState) Clone() *ChainState {
 	cp := &ChainState{
-		ChainID:        s.ChainID,
-		BaseDenom:      s.BaseDenom,
-		Height:         s.Height,
-		LastBlockHash:  s.LastBlockHash,
-		ProposalBond:   s.ProposalBond,
-		MinSelfBond:    s.MinSelfBond,
-		MinAuditorBond: s.MinAuditorBond,
-		NextProposalID: s.NextProposalID,
-		Accounts:       make(map[string]*Account, len(s.Accounts)),
-		Validators:     make(map[string]*Validator, len(s.Validators)),
-		Proposals:      make(map[uint64]*Proposal, len(s.Proposals)),
-		Attestations:   make(map[string]*Attestation, len(s.Attestations)),
+		ChainID:            s.ChainID,
+		BaseDenom:          s.BaseDenom,
+		Height:             s.Height,
+		LastBlockHash:      s.LastBlockHash,
+		Paused:             s.Paused,
+		ProposalBond:       s.ProposalBond,
+		MinSelfBond:        s.MinSelfBond,
+		MinAuditorBond:     s.MinAuditorBond,
+		AppealWindowBlocks: s.AppealWindowBlocks,
+		FeeSplitBps:        make(map[string]uint64, len(s.FeeSplitBps)),
+		NextProposalID:     s.NextProposalID,
+		SignerEpoch:        s.SignerEpoch,
+		ActiveSigners:      append([]string{}, s.ActiveSigners...),
+		SignerPolicyDigest: s.SignerPolicyDigest,
+		SignerRotations:    make([]SignerRotationRecord, len(s.SignerRotations)),
+		TreasurySpends:     append([]TreasurySpendRecord{}, s.TreasurySpends...),
+		Accounts:           make(map[string]*Account, len(s.Accounts)),
+		Validators:         make(map[string]*Validator, len(s.Validators)),
+		Proposals:          make(map[uint64]*Proposal, len(s.Proposals)),
+		Attestations:       make(map[string]*Attestation, len(s.Attestations)),
+		Services:           make(map[string]*ServiceRecord, len(s.Services)),
+		Releases:           make(map[string]*ReleaseRecord, len(s.Releases)),
+	}
+	for k, v := range s.FeeSplitBps {
+		cp.FeeSplitBps[k] = v
+	}
+	for i, sr := range s.SignerRotations {
+		srCopy := sr
+		srCopy.Signers = append([]string(nil), sr.Signers...)
+		cp.SignerRotations[i] = srCopy
+	}
+	for k, v := range s.Services {
+		sc := *v
+		cp.Services[k] = &sc
+	}
+	for k, v := range s.Releases {
+		rc := *v
+		cp.Releases[k] = &rc
 	}
 	for k, v := range s.Accounts {
 		ac := *v
@@ -192,6 +227,7 @@ func (s *ChainState) Clone() *ChainState {
 	}
 	for k, v := range s.Proposals {
 		pc := *v
+		pc.Action = cloneAction(v.Action)
 		pc.Votes = make(map[string]VoteRecord, len(v.Votes))
 		for vk, vv := range v.Votes {
 			pc.Votes[vk] = vv
@@ -239,6 +275,9 @@ func (s *ChainState) ApplyTransaction(tx Transaction, blockHeight uint64, blockT
 	}
 	if sender.Balance < tx.Fee {
 		return fmt.Errorf("insufficient balance for fee: have %d, need %d", sender.Balance, tx.Fee)
+	}
+	if s.Paused && !isGovernanceTxType(tx.Type) {
+		return errors.New("chain is currently in emergency pause; only governance transactions are allowed")
 	}
 
 	switch tx.Type {
@@ -340,6 +379,9 @@ func (s *ChainState) ApplyTransaction(tx Transaction, blockHeight uint64, blockT
 		if p.Deposit < s.ProposalBond {
 			return fmt.Errorf("proposal deposit %d is below minimum proposal_bond %d", p.Deposit, s.ProposalBond)
 		}
+		if err := ValidateGovernanceAction(p.Action); err != nil {
+			return fmt.Errorf("invalid governance action: %w", err)
+		}
 		house := strings.TrimSpace(p.House)
 		if house == "" {
 			house = HouseTokenHouse
@@ -369,6 +411,7 @@ func (s *ChainState) ApplyTransaction(tx Transaction, blockHeight uint64, blockT
 			Deposit:       p.Deposit,
 			Status:        ProposalStatusVoting,
 			CreatedHeight: blockHeight,
+			Action:        cloneAction(p.Action),
 			Votes:         make(map[string]VoteRecord),
 		}
 
@@ -489,19 +532,53 @@ func (s *ChainState) ApplyTransaction(tx Transaction, blockHeight uint64, blockT
 		sender.Reputation++
 
 		s.Attestations[attID] = &Attestation{
-			ID:             attID,
-			ServiceID:      strings.TrimSpace(p.ServiceID),
-			ReleaseVersion: strings.TrimSpace(p.ReleaseVersion),
-			ArtifactDigest: strings.TrimSpace(p.ArtifactDigest),
-			Auditor:        tx.From,
-			Verdict:        p.Verdict,
-			Notes:          strings.TrimSpace(p.Notes),
-			Bond:           p.Bond,
-			Height:         blockHeight,
-			TxHash:         tx.Hash,
-			RecordedAt:     blockTime,
+			ID:                   attID,
+			ServiceID:            strings.TrimSpace(p.ServiceID),
+			ReleaseVersion:       strings.TrimSpace(p.ReleaseVersion),
+			ArtifactDigest:       strings.TrimSpace(p.ArtifactDigest),
+			Auditor:              tx.From,
+			Verdict:              p.Verdict,
+			Notes:                strings.TrimSpace(p.Notes),
+			Bond:                 p.Bond,
+			Status:               AttestationStatusPending,
+			AppealDeadlineHeight: blockHeight + s.AppealWindowBlocks,
+			Height:               blockHeight,
+			TxHash:               tx.Hash,
+			RecordedAt:           blockTime,
 		}
 
+	case TxTypeGovExecute:
+		if err := s.applyGovExecute(tx, sender, blockHeight, blockTime); err != nil {
+			return err
+		}
+	case TxTypeRegisterService:
+		if err := s.applyRegisterService(tx, sender, blockHeight); err != nil {
+			return err
+		}
+	case TxTypeProposeRelease:
+		if err := s.applyProposeRelease(tx, sender, blockHeight); err != nil {
+			return err
+		}
+	case TxTypeActivateRelease:
+		if err := s.applyActivateRelease(tx, sender, blockHeight); err != nil {
+			return err
+		}
+	case TxTypeRetireService:
+		if err := s.applyRetireService(tx, sender, blockHeight); err != nil {
+			return err
+		}
+	case TxTypeAppealAttestation:
+		if err := s.applyAppealAttestation(tx, sender, blockHeight); err != nil {
+			return err
+		}
+	case TxTypeFinalizeAttestation:
+		if err := s.applyFinalizeAttestation(tx, sender, blockHeight); err != nil {
+			return err
+		}
+	case TxTypeResolveAppeal:
+		if err := s.applyResolveAppeal(tx, sender, blockHeight); err != nil {
+			return err
+		}
 	default:
 		return fmt.Errorf("unsupported transaction type %q", tx.Type)
 	}
