@@ -22,31 +22,53 @@ type TxLocation struct {
 	Index  int
 }
 
-// NodeStatus summarizes live node and chain state for RPC and CLI queries.
+// NodeStatus summarizes live node, P2P, and BFT consensus state for RPC and CLI queries.
 type NodeStatus struct {
-	ChainID          string `json:"chain_id"`
-	BaseDenom        string `json:"base_denom"`
-	Height           uint64 `json:"height"`
-	LastBlockHash    string `json:"last_block_hash"`
-	StateRoot        string `json:"state_root"`
-	Proposer         string `json:"proposer"`
-	MempoolSize      int    `json:"mempool_size"`
-	AccountCount     int    `json:"account_count"`
-	ValidatorCount   int    `json:"validator_count"`
-	ProposalCount    int    `json:"proposal_count"`
-	AttestationCount int    `json:"attestation_count"`
+	ChainID           string `json:"chain_id"`
+	BaseDenom         string `json:"base_denom"`
+	GenesisHash       string `json:"genesis_hash"`
+	Height            uint64 `json:"height"`
+	LastBlockHash     string `json:"last_block_hash"`
+	StateRoot         string `json:"state_root"`
+	Proposer          string `json:"proposer"`
+	NextProposer      string `json:"next_proposer"`
+	P2PURL            string `json:"p2p_url,omitempty"`
+	PeerCount         int    `json:"peer_count"`
+	TotalVotingPower  uint64 `json:"total_voting_power"`
+	QuorumVotingPower uint64 `json:"quorum_voting_power"`
+	MempoolSize       int    `json:"mempool_size"`
+	AccountCount      int    `json:"account_count"`
+	ValidatorCount    int    `json:"validator_count"`
+	ProposalCount     int    `json:"proposal_count"`
+	AttestationCount  int    `json:"attestation_count"`
 }
 
-// Node runs the 0AI Assurance Network appchain engine, mempool, block producer, and HTTP JSON-RPC server.
+// ServeOptions configures the RPC server, optional dedicated P2P server, peers/seeds, and block interval.
+type ServeOptions struct {
+	RPCAddr   string
+	P2PAddr   string
+	P2PURL    string
+	Peers     []string
+	Seeds     []string
+	BlockTime time.Duration
+	OnListen  func(rpcAddr net.Addr, p2pAddr net.Addr)
+}
+
+// Node runs the 0AI Assurance Network appchain engine, mempool, BFT block producer, P2P gossip, and HTTP RPC server.
 type Node struct {
-	mu       sync.RWMutex
-	store    *Store
-	state    *ChainState
-	blocks   []Block
-	proposer KeyPair
-	mempool  []Transaction
-	memSet   map[string]struct{}
-	txIndex  map[string]TxLocation
+	mu          sync.RWMutex
+	store       *Store
+	state       *ChainState
+	blocks      []Block
+	genesisHash string
+	proposer    KeyPair
+	mempool     []Transaction
+	memSet      map[string]struct{}
+	txIndex     map[string]TxLocation
+	peers       map[string]PeerInfo
+	p2pURL      string
+	round       uint32
+	httpClient  *http.Client
 }
 
 // OpenNode opens and verifies an initialized chain directory and constructs a runnable Node.
@@ -62,17 +84,20 @@ func OpenNode(home string) (*Node, error) {
 		}
 	}
 	return &Node{
-		store:    store,
-		state:    state,
-		blocks:   blocks,
-		proposer: proposer,
-		mempool:  make([]Transaction, 0),
-		memSet:   make(map[string]struct{}),
-		txIndex:  txIndex,
+		store:       store,
+		state:       state,
+		blocks:      blocks,
+		genesisHash: blocks[0].Hash,
+		proposer:    proposer,
+		mempool:     make([]Transaction, 0),
+		memSet:      make(map[string]struct{}),
+		txIndex:     txIndex,
+		peers:       make(map[string]PeerInfo),
+		httpClient:  &http.Client{Timeout: 3 * time.Second},
 	}, nil
 }
 
-// Status returns a snapshot of the node's current chain status.
+// Status returns a snapshot of the node's current chain, P2P, and BFT consensus status.
 func (n *Node) Status() (NodeStatus, error) {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
@@ -81,18 +106,28 @@ func (n *Node) Status() (NodeStatus, error) {
 	if err != nil {
 		return NodeStatus{}, err
 	}
+	totalPower := TotalVotingPower(n.state.Validators)
+	quorumPower := QuorumVotingPower(totalPower)
+	nextProp, _ := SelectProposer(n.state.Validators, n.state.Height+1, n.round)
+
 	return NodeStatus{
-		ChainID:          n.state.ChainID,
-		BaseDenom:        n.state.BaseDenom,
-		Height:           n.state.Height,
-		LastBlockHash:    n.state.LastBlockHash,
-		StateRoot:        root,
-		Proposer:         n.proposer.Address,
-		MempoolSize:      len(n.mempool),
-		AccountCount:     len(n.state.Accounts),
-		ValidatorCount:   len(n.state.Validators),
-		ProposalCount:    len(n.state.Proposals),
-		AttestationCount: len(n.state.Attestations),
+		ChainID:           n.state.ChainID,
+		BaseDenom:         n.state.BaseDenom,
+		GenesisHash:       n.genesisHash,
+		Height:            n.state.Height,
+		LastBlockHash:     n.state.LastBlockHash,
+		StateRoot:         root,
+		Proposer:          n.proposer.Address,
+		NextProposer:      nextProp.Address,
+		P2PURL:            n.p2pURL,
+		PeerCount:         len(n.peers),
+		TotalVotingPower:  totalPower,
+		QuorumVotingPower: quorumPower,
+		MempoolSize:       len(n.mempool),
+		AccountCount:      len(n.state.Accounts),
+		ValidatorCount:    len(n.state.Validators),
+		ProposalCount:     len(n.state.Proposals),
+		AttestationCount:  len(n.state.Attestations),
 	}, nil
 }
 
@@ -131,22 +166,55 @@ func (n *Node) SubmitTx(tx Transaction) (string, error) {
 	return tx.Hash, nil
 }
 
-// ProduceBlock drains the mempool, executes valid transactions, signs a new block, and persists it to disk.
+// ProduceBlock proposes, collects >= 2/3+ BFT precommit votes (when multi-validator), seals the CommitCertificate,
+// commits the block locally, and broadcasts it to peers.
 // When allowEmpty is false and the mempool is empty, ProduceBlock returns (nil, nil).
 func (n *Node) ProduceBlock(allowEmpty bool) (*Block, error) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.mu.RLock()
+	round := n.round
+	n.mu.RUnlock()
+	return n.ProduceBlockAtRound(allowEmpty, round)
+}
 
+// ProduceBlockAtRound proposes and finalizes a block for (localHeight+1, round) if this node is the expected proposer.
+func (n *Node) ProduceBlockAtRound(allowEmpty bool, round uint32) (*Block, error) {
+	n.mu.RLock()
 	if !allowEmpty && len(n.mempool) == 0 {
+		n.mu.RUnlock()
+		return nil, nil
+	}
+	nextHeight := n.state.Height + 1
+	activeVals := ActiveValidators(n.state.Validators)
+	totalPower := TotalVotingPower(n.state.Validators)
+	quorum := QuorumVotingPower(totalPower)
+	expectedProposer, err := SelectProposer(n.state.Validators, nextHeight, round)
+	if err != nil {
+		n.mu.RUnlock()
+		return nil, err
+	}
+	if expectedProposer.Address != n.proposer.Address {
+		n.mu.RUnlock()
 		return nil, nil
 	}
 
-	nextHeight := n.state.Height + 1
 	blockTime := time.Now().UTC().Format(time.RFC3339Nano)
 	nextState := n.state.Clone()
+	memSnapshot := make([]Transaction, len(n.mempool))
+	copy(memSnapshot, n.mempool)
+	prevHash := n.state.LastBlockHash
+	chainID := n.state.ChainID
+	valByAddr := make(map[string]Validator, len(activeVals))
+	for _, v := range activeVals {
+		valByAddr[v.Address] = v
+	}
+	peers := make([]PeerInfo, 0, len(n.peers))
+	for _, p := range n.peers {
+		peers = append(peers, p)
+	}
+	n.mu.RUnlock()
 
-	included := make([]Transaction, 0, len(n.mempool))
-	for _, tx := range n.mempool {
+	included := make([]Transaction, 0, len(memSnapshot))
+	for _, tx := range memSnapshot {
 		txSim := nextState.Clone()
 		if err := txSim.ApplyTransaction(tx, nextHeight, blockTime); err != nil {
 			continue
@@ -154,11 +222,6 @@ func (n *Node) ProduceBlock(allowEmpty bool) (*Block, error) {
 		nextState = txSim
 		included = append(included, tx)
 	}
-
-	// Always clear processed mempool entries.
-	n.mempool = n.mempool[:0]
-	n.memSet = make(map[string]struct{})
-
 	if !allowEmpty && len(included) == 0 {
 		return nil, nil
 	}
@@ -168,35 +231,169 @@ func (n *Node) ProduceBlock(allowEmpty bool) (*Block, error) {
 		return nil, fmt.Errorf("compute state root: %w", err)
 	}
 
-	block := Block{
+	candidate := Block{
 		Header: BlockHeader{
 			Height:    nextHeight,
-			ChainID:   n.state.ChainID,
+			ChainID:   chainID,
 			Timestamp: blockTime,
-			PrevHash:  n.state.LastBlockHash,
+			PrevHash:  prevHash,
 			StateRoot: stateRoot,
 		},
 		Transactions: included,
 	}
-	if err := block.Sign(n.proposer); err != nil {
+	if err := candidate.Sign(n.proposer); err != nil {
 		return nil, fmt.Errorf("sign block %d: %w", nextHeight, err)
 	}
 
-	nextState.Height = nextHeight
-	nextState.LastBlockHash = block.Hash
+	// Sign our own BFT precommit vote.
+	selfVote, err := SignPrecommit(chainID, nextHeight, round, candidate.Hash, n.proposer)
+	if err != nil {
+		return nil, fmt.Errorf("sign self precommit: %w", err)
+	}
+	votes := []PrecommitVote{selfVote}
+	seenVoters := map[string]struct{}{selfVote.Validator: {}}
+	votedPower := valByAddr[selfVote.Validator].VotingPower
 
-	if err := n.store.AppendBlock(block, nextState); err != nil {
+	// If more voting power is needed for 2/3+1 BFT quorum, collect precommit votes from peers.
+	if votedPower < quorum && len(peers) > 0 {
+		req := ProposeRequest{Round: round, Block: candidate}
+		voteCh := make(chan PrecommitVote, len(peers))
+		var wg sync.WaitGroup
+		for _, peer := range peers {
+			if peer.P2PURL == "" {
+				continue
+			}
+			wg.Add(1)
+			go func(target string) {
+				defer wg.Done()
+				var v PrecommitVote
+				if err := n.p2pPostJSON(target+"/p2p/propose", req, &v); err == nil {
+					voteCh <- v
+				}
+			}(peer.P2PURL)
+		}
+		wg.Wait()
+		close(voteCh)
+
+		for v := range voteCh {
+			if v.ChainID != chainID || v.Height != nextHeight || v.Round != round || v.BlockHash != candidate.Hash {
+				continue
+			}
+			if _, dup := seenVoters[v.Validator]; dup {
+				continue
+			}
+			val, ok := valByAddr[v.Validator]
+			if !ok || !strings.EqualFold(val.PubKey, v.PubKey) {
+				continue
+			}
+			if err := v.Verify(); err != nil {
+				continue
+			}
+			seenVoters[v.Validator] = struct{}{}
+			votes = append(votes, v)
+			votedPower += val.VotingPower
+		}
+	}
+
+	if votedPower < quorum {
+		n.mu.Lock()
+		if n.state.Height+1 == nextHeight && n.round == round {
+			n.round++
+		}
+		n.mu.Unlock()
+		return nil, fmt.Errorf("insufficient BFT precommit quorum at height %d round %d: voted_power=%d < quorum=%d",
+			nextHeight, round, votedPower, quorum)
+	}
+
+	sort.Slice(votes, func(i, j int) bool { return votes[i].Validator < votes[j].Validator })
+	candidate.Commit = &CommitCertificate{
+		Height:    nextHeight,
+		Round:     round,
+		BlockHash: candidate.Hash,
+		Votes:     votes,
+	}
+
+	if err := n.ApplyCommittedBlock(candidate); err != nil {
 		return nil, err
 	}
 
-	n.state = nextState
-	n.blocks = append(n.blocks, block)
-	for idx, tx := range block.Transactions {
-		n.txIndex[tx.Hash] = TxLocation{Height: block.Header.Height, Index: idx}
+	// Broadcast finalized block to all peers.
+	n.BroadcastBlock(candidate, true)
+
+	cp := candidate
+	return &cp, nil
+}
+
+// TriggerBlockCommit commits pending transactions either locally (if this node is the expected proposer)
+// or by requesting the expected proposer peer to produce & finalize the next BFT block.
+func (n *Node) TriggerBlockCommit(allowEmpty bool) (*Block, error) {
+	n.mu.RLock()
+	if !allowEmpty && len(n.mempool) == 0 {
+		n.mu.RUnlock()
+		return nil, nil
+	}
+	nextHeight := n.state.Height + 1
+	startRound := n.round
+	activeVals := ActiveValidators(n.state.Validators)
+	valMap := make(map[string]*Validator, len(activeVals))
+	for i := range activeVals {
+		v := activeVals[i]
+		valMap[v.ID] = &v
+	}
+	n.mu.RUnlock()
+
+	maxRounds := uint32(len(activeVals))
+	if maxRounds == 0 {
+		maxRounds = 1
 	}
 
-	cp := block
-	return &cp, nil
+	peers := n.Peers()
+	peerByAddr := make(map[string]string, len(peers))
+	for _, p := range peers {
+		if p.P2PURL != "" {
+			peerByAddr[p.Address] = p.P2PURL
+		}
+	}
+
+	var lastErr error
+	for offset := uint32(0); offset < maxRounds; offset++ {
+		r := startRound + offset
+		expectedProposer, err := SelectProposer(valMap, nextHeight, r)
+		if err != nil {
+			return nil, err
+		}
+		if expectedProposer.Address == n.proposer.Address {
+			b, err := n.ProduceBlockAtRound(allowEmpty, r)
+			if err == nil && b != nil {
+				return b, nil
+			}
+			if err != nil {
+				lastErr = err
+			}
+			continue
+		}
+		proposerURL, ok := peerByAddr[expectedProposer.Address]
+		if !ok {
+			continue
+		}
+		endpoint := fmt.Sprintf("%s/block/produce?round=%d", proposerURL, r)
+		if allowEmpty {
+			endpoint += "&empty=true"
+		}
+		var resp struct {
+			Produced bool   `json:"produced"`
+			Block    *Block `json:"block"`
+		}
+		if err := n.p2pPostJSON(endpoint, map[string]any{}, &resp); err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.Produced && resp.Block != nil {
+			_ = n.ApplyCommittedBlock(*resp.Block)
+			return resp.Block, nil
+		}
+	}
+	return nil, lastErr
 }
 
 // GetBlock returns a copy of the block at height.
@@ -216,9 +413,10 @@ func (n *Node) StateSnapshot() *ChainState {
 	return n.state.Clone()
 }
 
-// HTTPHandler builds the JSON-RPC / REST HTTP handler for the node.
+// HTTPHandler builds the JSON-RPC / REST + P2P HTTP handler for the node.
 func (n *Node) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
+	n.registerP2PRoutes(mux)
 
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -313,13 +511,24 @@ func (n *Node) HTTPHandler() http.Handler {
 			return
 		}
 		allowEmpty := r.URL.Query().Get("empty") == "true"
-		b, err := n.ProduceBlock(allowEmpty)
+		var b *Block
+		var err error
+		if rawRound := strings.TrimSpace(r.URL.Query().Get("round")); rawRound != "" {
+			rv, parseErr := strconv.ParseUint(rawRound, 10, 32)
+			if parseErr != nil {
+				writeRPCError(w, http.StatusBadRequest, "invalid round")
+				return
+			}
+			b, err = n.ProduceBlockAtRound(allowEmpty, uint32(rv))
+		} else {
+			b, err = n.TriggerBlockCommit(allowEmpty)
+		}
 		if err != nil {
 			writeRPCError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		if b == nil {
-			writeRPCJSON(w, http.StatusOK, map[string]any{"produced": false, "reason": "mempool empty"})
+			writeRPCJSON(w, http.StatusOK, map[string]any{"produced": false, "reason": "mempool empty or awaiting proposer"})
 			return
 		}
 		writeRPCJSON(w, http.StatusOK, map[string]any{"produced": true, "block": b})
@@ -487,12 +696,15 @@ func (n *Node) HTTPHandler() http.Handler {
 				writeRPCError(w, http.StatusBadRequest, err.Error())
 				return
 			}
+			commitNow := r.URL.Query().Get("commit") == "true"
+			n.GossipTx(tx, commitNow)
+
 			resp := map[string]any{
 				"accepted": true,
 				"tx_hash":  txHash,
 			}
-			if r.URL.Query().Get("commit") == "true" {
-				b, err := n.ProduceBlock(false)
+			if commitNow {
+				b, err := n.TriggerBlockCommit(false)
 				if err != nil {
 					writeRPCError(w, http.StatusInternalServerError, err.Error())
 					return
@@ -502,6 +714,9 @@ func (n *Node) HTTPHandler() http.Handler {
 					resp["block_height"] = b.Header.Height
 					resp["block_hash"] = b.Hash
 					resp["state_root"] = b.Header.StateRoot
+					if b.Commit != nil {
+						resp["commit_votes"] = len(b.Commit.Votes)
+					}
 				}
 			}
 			writeRPCJSON(w, http.StatusAccepted, resp)
@@ -530,51 +745,132 @@ func (n *Node) HTTPHandler() http.Handler {
 	return mux
 }
 
-// Serve runs the HTTP JSON-RPC server and optional background block producer until ctx is canceled.
+// Serve runs the HTTP JSON-RPC server (backward-compatible wrapper around ServeWithOptions).
 func (n *Node) Serve(ctx context.Context, rpcAddr string, blockTime time.Duration, onListen func(net.Addr)) error {
-	ln, err := net.Listen("tcp", rpcAddr)
+	return n.ServeWithOptions(ctx, ServeOptions{
+		RPCAddr:   rpcAddr,
+		BlockTime: blockTime,
+		OnListen: func(rpc net.Addr, _ net.Addr) {
+			if onListen != nil {
+				onListen(rpc)
+			}
+		},
+	})
+}
+
+// ServeWithOptions starts the RPC server, optional dedicated P2P server, peer handshakes,
+// catch-up sync, and periodic BFT block production until ctx is canceled.
+func (n *Node) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
+	rpcLn, err := net.Listen("tcp", opts.RPCAddr)
 	if err != nil {
-		return fmt.Errorf("listen %s: %w", rpcAddr, err)
-	}
-	if onListen != nil {
-		onListen(ln.Addr())
+		return fmt.Errorf("listen rpc %s: %w", opts.RPCAddr, err)
 	}
 
-	srv := &http.Server{
-		Handler:           n.HTTPHandler(),
+	var p2pLn net.Listener
+	if strings.TrimSpace(opts.P2PAddr) != "" && opts.P2PAddr != opts.RPCAddr {
+		p2pLn, err = net.Listen("tcp", opts.P2PAddr)
+		if err != nil {
+			_ = rpcLn.Close()
+			return fmt.Errorf("listen p2p %s: %w", opts.P2PAddr, err)
+		}
+	}
+
+	advertisedP2P := normalizeURL(opts.P2PURL)
+	if advertisedP2P == "" {
+		if p2pLn != nil {
+			advertisedP2P = "http://" + p2pLn.Addr().String()
+		} else {
+			advertisedP2P = "http://" + rpcLn.Addr().String()
+		}
+	}
+	n.SetP2PURL(advertisedP2P)
+
+	handler := n.HTTPHandler()
+	rpcSrv := &http.Server{
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	var p2pSrv *http.Server
+	if p2pLn != nil {
+		p2pSrv = &http.Server{
+			Handler:           handler,
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+	}
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := rpcSrv.Serve(rpcLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
-		close(errCh)
 	}()
+	if p2pSrv != nil {
+		go func() {
+			if err := p2pSrv.Serve(p2pLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+	}
+
+	if opts.OnListen != nil {
+		var pAddr net.Addr
+		if p2pLn != nil {
+			pAddr = p2pLn.Addr()
+		}
+		opts.OnListen(rpcLn.Addr(), pAddr)
+	}
+
+	// Connect to configured seeds and peers asynchronously, then catch up.
+	allBootstrap := append(append([]string{}, opts.Seeds...), opts.Peers...)
+	connectAll := func() {
+		for _, peerURL := range allBootstrap {
+			_ = n.ConnectPeer(peerURL)
+		}
+		_, _ = n.SyncFromPeers()
+	}
+	if len(allBootstrap) > 0 {
+		go connectAll()
+	}
 
 	var ticker *time.Ticker
 	var tickCh <-chan time.Time
-	if blockTime > 0 {
-		ticker = time.NewTicker(blockTime)
+	if opts.BlockTime > 0 {
+		ticker = time.NewTicker(opts.BlockTime)
 		tickCh = ticker.C
 		defer ticker.Stop()
 	}
+
+	syncInterval := 2 * time.Second
+	if opts.BlockTime > 0 && opts.BlockTime < syncInterval {
+		syncInterval = opts.BlockTime
+	}
+	syncTicker := time.NewTicker(syncInterval)
+	defer syncTicker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_ = srv.Shutdown(shutdownCtx)
+			_ = rpcSrv.Shutdown(shutdownCtx)
+			if p2pSrv != nil {
+				_ = p2pSrv.Shutdown(shutdownCtx)
+			}
 			return nil
 		case err := <-errCh:
 			return err
 		case <-tickCh:
 			_, _ = n.ProduceBlock(false)
+		case <-syncTicker.C:
+			if len(allBootstrap) > 0 {
+				connectAll()
+			}
 		}
 	}
 }

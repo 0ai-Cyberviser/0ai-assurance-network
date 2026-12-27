@@ -90,6 +90,45 @@ func InitStore(home string, genesis GenesisConfig, proposer KeyPair) (*Store, *C
 	return st, state, genesisBlock, nil
 }
 
+// InitStoreWithGenesisBlock initializes a validator's chain directory using a pre-signed shared genesis block 0
+// (used for multi-validator localnets where every node must share the exact same genesis_hash).
+func InitStoreWithGenesisBlock(home string, genesis GenesisConfig, genesisBlock Block, nodeKey KeyPair) (*Store, *ChainState, error) {
+	st := NewStore(home)
+	if _, err := os.Stat(st.GenesisPath()); err == nil {
+		return nil, nil, fmt.Errorf("chain home %s is already initialized (%s exists)", st.Home, genesisFileName)
+	}
+	if err := os.MkdirAll(st.Home, 0o755); err != nil {
+		return nil, nil, fmt.Errorf("create chain home: %w", err)
+	}
+	if err := genesisBlock.VerifyIntegrity(); err != nil {
+		return nil, nil, fmt.Errorf("invalid shared genesis block: %w", err)
+	}
+	state, err := NewStateFromGenesis(genesis)
+	if err != nil {
+		return nil, nil, err
+	}
+	stateRoot, err := state.StateRoot()
+	if err != nil {
+		return nil, nil, err
+	}
+	if genesisBlock.Header.Height != 0 || genesisBlock.Header.PrevHash != ZeroHash || genesisBlock.Header.StateRoot != stateRoot {
+		return nil, nil, errors.New("shared genesis block header does not match genesis state")
+	}
+	state.Height = 0
+	state.LastBlockHash = genesisBlock.Hash
+
+	if err := SaveKeyFile(st.NodeKeyPath(), nodeKey); err != nil {
+		return nil, nil, err
+	}
+	if err := writeJSONAtomic(st.GenesisPath(), genesis, 0o644); err != nil {
+		return nil, nil, err
+	}
+	if err := st.AppendBlock(genesisBlock, state); err != nil {
+		return nil, nil, err
+	}
+	return st, state, nil
+}
+
 // OpenStore loads an existing chain directory, cryptographically replays and verifies every block,
 // and returns the verified Store, ChainState, Blocks, and node KeyPair.
 func OpenStore(home string) (*Store, *ChainState, []Block, KeyPair, error) {
@@ -218,6 +257,27 @@ func ReplayAndVerify(home string) (*ChainState, []Block, *VerifyReport, error) {
 		}
 		if i == 0 && len(b.Transactions) != 0 {
 			return nil, nil, nil, errors.New("genesis block 0 must not contain transactions")
+		}
+		if i > 0 {
+			// Verify BFT commit certificate and expected weighted round-robin proposer against height-1 validators.
+			preValidators := state.Validators
+			activeCount := len(ActiveValidators(preValidators))
+			if b.Commit != nil {
+				if err := VerifyCommitCertificate(b.Commit, b, preValidators); err != nil {
+					return nil, nil, nil, err
+				}
+				expectedProposer, err := SelectProposer(preValidators, b.Header.Height, b.Commit.Round)
+				if err != nil {
+					return nil, nil, nil, fmt.Errorf("select expected proposer for block %d: %w", b.Header.Height, err)
+				}
+				if b.Header.Proposer != expectedProposer.Address {
+					return nil, nil, nil, fmt.Errorf("block %d proposer %s does not match expected weighted round-robin proposer %s (round %d)",
+						b.Header.Height, b.Header.Proposer, expectedProposer.Address, b.Commit.Round)
+				}
+			} else if activeCount > 1 {
+				return nil, nil, nil, fmt.Errorf("block %d missing BFT commit certificate for multi-validator set (%d active validators)",
+					b.Header.Height, activeCount)
+			}
 		}
 		for txIdx, tx := range b.Transactions {
 			if err := state.ApplyTransaction(tx, b.Header.Height, b.Header.Timestamp); err != nil {
