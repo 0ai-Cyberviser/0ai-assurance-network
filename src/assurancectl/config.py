@@ -34,8 +34,24 @@ def root_dir(explicit_root: str | Path | None = None) -> Path:
 
 
 def _load_json(path: Path) -> dict[str, Any]:
-    with path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError as exc:
+        raise ValidationError(f"config file not found: {path}") from exc
+    except IsADirectoryError as exc:
+        raise ValidationError(f"config path is a directory: {path}") from exc
+    except json.JSONDecodeError as exc:
+        raise ValidationError(
+            f"config file is not valid JSON: {path} (line {exc.lineno}, column {exc.colno})"
+        ) from exc
+    except UnicodeDecodeError as exc:
+        raise ValidationError(f"config file is not valid UTF-8: {path}") from exc
+    if not isinstance(data, dict):
+        raise ValidationError(
+            f"config file must contain a JSON object: {path} (got {type(data).__name__})"
+        )
+    return data
 
 
 def load_config(explicit_root: str | Path | None = None) -> LoadedConfig:

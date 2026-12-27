@@ -545,6 +545,28 @@ def _print_governance_remediation(plans, emit_json: bool) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the CLI, reporting input/IO failures as concise errors instead of tracebacks."""
+    try:
+        return _dispatch(argv)
+    except ValidationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except json.JSONDecodeError as exc:
+        print(
+            f"error: invalid JSON: {exc.msg} (line {exc.lineno}, column {exc.colno})",
+            file=sys.stderr,
+        )
+        return 1
+    except UnicodeDecodeError as exc:
+        print(f"error: input is not valid UTF-8: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        target = f": {exc.filename}" if getattr(exc, "filename", None) else ""
+        print(f"error: {exc.strerror or exc}{target}", file=sys.stderr)
+        return 1
+
+
+def _dispatch(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
 

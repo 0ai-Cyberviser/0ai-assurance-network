@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import urllib.error
 import urllib.request
 from typing import Any
+
+from mcp_connectors.github import GitHubAPIError, _quote_segment, _urlopen
 
 
 def is_cross_repo_pr(pr: dict[str, Any]) -> bool:
@@ -90,10 +93,17 @@ def update_pull_request(
         The updated pull request object as returned by the GitHub API.
 
     Raises:
-        urllib.error.HTTPError: On non-2xx responses.
+        GitHubAPIError: On non-2xx responses (``status_code`` is the HTTP
+            status) or network failures/timeouts (``status_code`` is 0).
+        ValueError: If ``owner``, ``repo``, or ``pull_number`` is empty or a
+            dot path segment.
     """
     payload = build_update_payload(pr, updates)
-    url = f"https://api.github.com/repos/{owner}/{repo}/pulls/{pull_number}"
+    url = (
+        "https://api.github.com/repos"
+        f"/{_quote_segment(owner, 'owner')}/{_quote_segment(repo, 'repo')}"
+        f"/pulls/{_quote_segment(pull_number, 'pull_number')}"
+    )
     body = json.dumps(payload).encode()
     req = urllib.request.Request(
         url,
@@ -106,5 +116,11 @@ def update_pull_request(
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    with urllib.request.urlopen(req) as resp:
-        return json.loads(resp.read().decode())
+    try:
+        with _urlopen(req) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        raise GitHubAPIError(exc.code, str(exc)) from exc
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise GitHubAPIError(0, f"GitHub request failed: {reason}") from exc
