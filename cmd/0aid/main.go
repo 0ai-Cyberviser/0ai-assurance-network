@@ -789,12 +789,38 @@ func run(args []string) error {
 		fs := flag.NewFlagSet("signer-rotation-ledger-continuity-manifest", flag.ContinueOnError)
 		inventoryPaths := fs.String("inventories", "", "comma-separated retained inventory snapshot paths")
 		verificationPaths := fs.String("inventory-verifications", "", "comma-separated retained inventory verification receipt paths")
-	case "signer-rotation-ledger-continuity-manifest":
-		fs := flag.NewFlagSet("signer-rotation-ledger-continuity-manifest", flag.ContinueOnError)
-		snapshotPaths := fs.String("snapshots", "", "comma-separated retained inventory snapshot paths")
+		snapshotPaths := fs.String("snapshots", "", "comma-separated retained inventory snapshot paths (snapshot-receipt continuity mode)")
 		out := fs.String("out", "", "output file path")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
+		}
+		useSnapshots := strings.TrimSpace(*snapshotPaths) != ""
+		useInventories := strings.TrimSpace(*inventoryPaths) != "" || strings.TrimSpace(*verificationPaths) != ""
+		if useSnapshots && useInventories {
+			return errors.New("signer-rotation-ledger-continuity-manifest accepts either --snapshots or --inventories with --inventory-verifications, not both")
+		}
+		if useSnapshots {
+			snapshots, err := readRetainedInventorySnapshots(*snapshotPaths)
+			if err != nil {
+				return err
+			}
+			continuity, err := project.BuildSignerRotationActivationAuditRetainedInventorySnapshotContinuityManifest(project.SignerRotationActivationAuditRetainedInventoryContinuityRequest{
+				Snapshots: snapshots,
+			})
+			if err != nil {
+				return err
+			}
+			if *out != "" {
+				if err := project.WriteJSON(filepath.Clean(*out), continuity); err != nil {
+					return err
+				}
+			} else if err := printJSON(continuity); err != nil {
+				return err
+			}
+			if continuity.Status != "continuous" {
+				return errors.New("retained inventory continuity manifest verification failed")
+			}
+			return nil
 		}
 		if strings.TrimSpace(*inventoryPaths) == "" {
 			return errors.New("signer-rotation-ledger-continuity-manifest requires --inventories")
@@ -807,14 +833,6 @@ func run(args []string) error {
 			return err
 		}
 		manifest, err := project.BuildSignerRotationActivationAuditRetainedInventoryContinuityManifest(project.SignerRotationActivationAuditRetainedInventoryContinuityManifestRequest{
-		if strings.TrimSpace(*snapshotPaths) == "" {
-			return errors.New("signer-rotation-ledger-continuity-manifest requires --snapshots")
-		}
-		snapshots, err := readRetainedInventorySnapshots(*snapshotPaths)
-		if err != nil {
-			return err
-		}
-		continuity, err := project.BuildSignerRotationActivationAuditRetainedInventoryContinuityManifest(project.SignerRotationActivationAuditRetainedInventoryContinuityRequest{
 			Snapshots: snapshots,
 		})
 		if err != nil {
@@ -828,13 +846,6 @@ func run(args []string) error {
 			return err
 		}
 		if manifest.Status != "continuous" {
-			if err := project.WriteJSON(filepath.Clean(*out), continuity); err != nil {
-				return err
-			}
-		} else if err := printJSON(continuity); err != nil {
-			return err
-		}
-		if continuity.Status != "continuous" {
 			return errors.New("retained inventory continuity manifest verification failed")
 		}
 		return nil
@@ -1007,7 +1018,6 @@ func run(args []string) error {
 func usageError() error {
 	return errors.New(
 		"usage: 0aid <version|module-map|module-plan|identity-plan|signer-manifest|signer-rotation-receipt|signer-rotation-approve|signer-rotation-finalize|signer-rotation-activate|signer-rotation-apply|signer-rotation-verify|signer-rotation-ledger-append|signer-rotation-ledger-reconcile|signer-rotation-ledger-export|signer-rotation-ledger-verify-export|signer-rotation-ledger-archive-index|signer-rotation-ledger-promote|signer-rotation-ledger-verify-promotion|signer-rotation-ledger-retained-inventory|signer-rotation-ledger-verify-inventory|signer-rotation-ledger-continuity-manifest|show-plan|init-genesis|render-validator|render-identity|init-node|collect-validator|assemble-genesis|assemble-localnet> [flags]",
-		"usage: 0aid <version|module-map|module-plan|identity-plan|signer-manifest|signer-rotation-receipt|signer-rotation-approve|signer-rotation-finalize|signer-rotation-activate|signer-rotation-apply|signer-rotation-verify|signer-rotation-ledger-append|signer-rotation-ledger-reconcile|signer-rotation-ledger-export|signer-rotation-ledger-verify-export|signer-rotation-ledger-archive-index|signer-rotation-ledger-promote|signer-rotation-ledger-verify-promotion|signer-rotation-ledger-retained-inventory|signer-rotation-ledger-continuity-manifest|show-plan|init-genesis|render-validator|render-identity|init-node|collect-validator|assemble-genesis|assemble-localnet> [flags]",
 	)
 }
 
@@ -1129,6 +1139,10 @@ func readRetainedInventoryContinuityPackages(inventoryPaths string, verification
 	}
 	if len(collected) == 0 {
 		return nil, fmt.Errorf("no retained inventory snapshots found")
+	}
+	return collected, nil
+}
+
 func readRetainedInventorySnapshots(path string) ([]project.SignerRotationActivationAuditRetainedInventorySnapshot, error) {
 	paths := strings.Split(path, ",")
 	collected := make([]project.SignerRotationActivationAuditRetainedInventorySnapshot, 0, len(paths))

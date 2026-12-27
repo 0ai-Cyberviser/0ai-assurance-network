@@ -3,8 +3,7 @@ PYTHON ?= python3
 GOCACHE ?= $(CURDIR)/.cache/go-build
 GOMODCACHE ?= $(CURDIR)/.cache/go-mod
 
-.PHONY: help validate render-localnet readiness governance-sim governance-queue governance-trends governance-remediation governance-replay governance-drift go-build go-test module-plan identity-plan signer-manifest signer-rotation-receipt signer-rotation-approve signer-rotation-finalize signer-rotation-activate signer-rotation-apply signer-rotation-verify signer-rotation-ledger-append signer-rotation-ledger-reconcile signer-rotation-ledger-export signer-rotation-ledger-verify-export signer-rotation-ledger-archive-index signer-rotation-ledger-promote signer-rotation-ledger-verify-promotion signer-rotation-ledger-retained-inventory signer-rotation-ledger-verify-inventory signer-rotation-ledger-continuity-manifest init-node collect-validator assemble-genesis assemble-localnet clean
-.PHONY: help validate render-localnet readiness governance-sim governance-queue governance-trends governance-remediation governance-replay governance-drift governance-threat-scan governance-multi-model go-build go-test module-plan identity-plan signer-manifest signer-rotation-receipt signer-rotation-approve signer-rotation-finalize signer-rotation-activate signer-rotation-apply signer-rotation-verify signer-rotation-ledger-append signer-rotation-ledger-reconcile signer-rotation-ledger-export signer-rotation-ledger-verify-export signer-rotation-ledger-archive-index signer-rotation-ledger-promote signer-rotation-ledger-verify-promotion signer-rotation-ledger-retained-inventory init-node collect-validator assemble-genesis assemble-localnet funding-deploy funding-validate funding-test clean
+.PHONY: help validate render-localnet readiness governance-sim governance-queue governance-trends governance-remediation governance-replay governance-drift governance-threat-scan governance-multi-model go-build go-test module-plan identity-plan signer-manifest signer-rotation-receipt signer-rotation-approve signer-rotation-finalize signer-rotation-activate signer-rotation-apply signer-rotation-verify signer-rotation-ledger-append signer-rotation-ledger-reconcile signer-rotation-ledger-export signer-rotation-ledger-verify-export signer-rotation-ledger-archive-index signer-rotation-ledger-promote signer-rotation-ledger-verify-promotion signer-rotation-ledger-retained-inventory signer-rotation-ledger-verify-inventory signer-rotation-ledger-continuity-manifest init-node collect-validator assemble-genesis assemble-localnet funding-deploy funding-validate funding-test clean
 
 help:
 	@echo ""
@@ -202,8 +201,8 @@ signer-rotation-ledger-continuity-manifest:
 	@test -n "$(INVENTORIES)" || (echo "Usage: make signer-rotation-ledger-continuity-manifest INVENTORIES=build/rotation/retained-archive-inventory.json INVENTORY_VERIFICATIONS=build/rotation/retained-archive-inventory-verification.json" && exit 1)
 	@test -n "$(INVENTORY_VERIFICATIONS)" || (echo "Usage: make signer-rotation-ledger-continuity-manifest INVENTORIES=build/rotation/retained-archive-inventory.json INVENTORY_VERIFICATIONS=build/rotation/retained-archive-inventory-verification.json" && exit 1)
 	./0aid signer-rotation-ledger-continuity-manifest --inventories $(INVENTORIES) --inventory-verifications $(INVENTORY_VERIFICATIONS) $(if $(OUT),--out $(OUT),)
-signer-rotation-ledger-continuity-manifest:
-	@test -n "$(SNAPSHOTS)" || (echo "Usage: make signer-rotation-ledger-continuity-manifest SNAPSHOTS=build/rotation/retained-archive-inventory.json" && exit 1)
+signer-rotation-ledger-continuity-manifest-snapshots:
+	@test -n "$(SNAPSHOTS)" || (echo "Usage: make signer-rotation-ledger-continuity-manifest-snapshots SNAPSHOTS=build/rotation/retained-archive-inventory.json" && exit 1)
 	./0aid signer-rotation-ledger-continuity-manifest --snapshots $(SNAPSHOTS) $(if $(OUT),--out $(OUT),)
 
 init-node:
