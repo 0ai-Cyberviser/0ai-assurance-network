@@ -219,7 +219,7 @@ def main() -> int:
             funding_config,
             args.output,
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - CLI boundary: report any generation failure and exit 1
         print(f"ERROR: Failed to generate deployment: {e}")
         return 1
 

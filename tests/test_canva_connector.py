@@ -19,7 +19,7 @@ from unittest.mock import MagicMock, call
 # Allow direct imports from the src layout without installing the package.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from assurancectl.canva_connector import (  # noqa: E402
+from assurancectl.canva_connector import (
     UPLOADS_FOLDER_ID,
     CanvaClient,
     list_all_folder_items,

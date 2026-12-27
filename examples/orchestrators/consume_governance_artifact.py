@@ -4,7 +4,6 @@ import json
 import sys
 from pathlib import Path
 
-
 SUPPORTED_SCHEMA = "0ai.assurance.governance.artifact"
 SUPPORTED_MAJOR = "1"
 

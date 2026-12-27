@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-
 GOVERNANCE_ARTIFACT_SCHEMA = "0ai.assurance.governance.artifact"
 GOVERNANCE_ARTIFACT_SCHEMA_VERSION = "1.0.0"
 GOVERNANCE_ARTIFACT_COMPATIBILITY = {

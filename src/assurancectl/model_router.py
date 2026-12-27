@@ -128,16 +128,15 @@ def aggregate_model_results(
 
     if strategy == "waterfall":
         # Use the first successful result
-        for model_id in model_results:
-            result = model_results[model_id]
+        for result in model_results.values():
             if result.get("success", False):
                 return result, True, result.get("confidence", 0.5)
         return {}, False, 0.0
 
     elif strategy == "consensus":
         # Weighted voting across models
-        method = strategy_config.get("method", "weighted_voting")
-        conflict_resolution = strategy_config.get("conflict_resolution", "most_conservative")
+        # "method" and "conflict_resolution" from strategy_config are not applied yet:
+        # consensus always uses the most conservative class and averaged scores.
 
         # Collect all results
         classes = []
@@ -147,7 +146,7 @@ def aggregate_model_results(
         all_rationale = []
         all_remediation = []
 
-        for model_id, result in model_results.items():
+        for _model_id, result in model_results.items():
             if result.get("success", False):
                 classes.append(result.get("proposal_class", "standard"))
                 risk_scores.append(result.get("risk_score", 0))
@@ -228,8 +227,7 @@ def aggregate_model_results(
 
     else:
         # Default: use specialized model if available
-        for model_id in model_results:
-            result = model_results[model_id]
+        for result in model_results.values():
             if result.get("success", False):
                 return result, True, result.get("confidence", 0.5)
         return {}, False, 0.0
@@ -277,7 +275,7 @@ def route_inference(
                 "success": True,
                 **result
             }
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - isolate one failing model so the others still run
             model_results[model_id] = {
                 "success": False,
                 "error": str(e)

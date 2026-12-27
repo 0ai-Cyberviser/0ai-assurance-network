@@ -81,8 +81,9 @@ def validate_record(path: Path) -> list[str]:
     if dataset.get("dataset_action") not in ALLOWED_DATASET_ACTIONS:
         errors.append(_fail(path, "dataset_candidate.dataset_action is not allowed"))
 
-    if record.get("policy_decision") in {"human_review_required", "blocked"}:
-        if record.get("self_improvement", {}).get("requires_human_approval") is not True:
+    if record.get("policy_decision") in {"human_review_required", "blocked"} and (
+        record.get("self_improvement", {}).get("requires_human_approval") is not True
+    ):
             errors.append(_fail(path, "human-review or blocked records must require human approval"))
 
     if _contains_blocked_secret(record):
