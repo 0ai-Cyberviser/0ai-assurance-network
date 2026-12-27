@@ -340,10 +340,11 @@ type BlockHeader struct {
 
 // Block is an immutable, proposer-signed block in the 0AI Assurance Network chain.
 type Block struct {
-	Header       BlockHeader   `json:"header"`
-	Transactions []Transaction `json:"transactions"`
-	Signature    string        `json:"signature"`
-	Hash         string        `json:"hash"`
+	Header       BlockHeader        `json:"header"`
+	Transactions []Transaction      `json:"transactions"`
+	Signature    string             `json:"signature"`
+	Hash         string             `json:"hash"`
+	Commit       *CommitCertificate `json:"commit,omitempty"`
 }
 
 // ComputeHash returns the canonical SHA-256 hash of the block header.

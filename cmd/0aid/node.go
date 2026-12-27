@@ -129,6 +129,10 @@ func runNode(args []string) error {
 		fs := flag.NewFlagSet("node start", flag.ContinueOnError)
 		home := fs.String("home", "", "chain data directory")
 		rpcAddr := fs.String("rpc-addr", "127.0.0.1:26657", "HTTP JSON-RPC listen address")
+		p2pListen := fs.String("p2p-listen", "", "optional dedicated HTTP P2P listen address (defaults to sharing --rpc-addr)")
+		p2pURL := fs.String("p2p-url", "", "advertised P2P URL (defaults to http://<p2p-listen> or http://<rpc-addr>)")
+		peersCSV := fs.String("peers", "", "comma-separated persistent peer P2P URLs")
+		seedsCSV := fs.String("seeds", "", "comma-separated seed node P2P URLs")
 		blockTime := fs.Duration("block-time", 2*time.Second, "block production interval (0 for on-demand only)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
@@ -143,10 +147,22 @@ func runNode(args []string) error {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 
-		return node.Serve(ctx, *rpcAddr, *blockTime, func(addr net.Addr) {
-			st, _ := node.Status()
-			fmt.Fprintf(os.Stderr, "0aid node started: chain_id=%s height=%d rpc=http://%s proposer=%s\n",
-				st.ChainID, st.Height, addr.String(), st.Proposer)
+		return node.ServeWithOptions(ctx, chain.ServeOptions{
+			RPCAddr:   *rpcAddr,
+			P2PAddr:   *p2pListen,
+			P2PURL:    *p2pURL,
+			Peers:     splitCSV(*peersCSV),
+			Seeds:     splitCSV(*seedsCSV),
+			BlockTime: *blockTime,
+			OnListen: func(rAddr net.Addr, pAddr net.Addr) {
+				st, _ := node.Status()
+				p2pInfo := "shared"
+				if pAddr != nil {
+					p2pInfo = "http://" + pAddr.String()
+				}
+				fmt.Fprintf(os.Stderr, "0aid node started: chain_id=%s height=%d rpc=http://%s p2p=%s proposer=%s quorum=%d/%d\n",
+					st.ChainID, st.Height, rAddr.String(), p2pInfo, st.Proposer, st.QuorumVotingPower, st.TotalVotingPower)
+			},
 		})
 
 	case "status":
@@ -430,4 +446,18 @@ func rpcPostJSON(baseURL, path string, payload any, dest any) error {
 		return fmt.Errorf("decode rpc response: %w", err)
 	}
 	return nil
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
