@@ -618,6 +618,7 @@ type SignerRotationActivationAuditRetainedInventoryContinuityManifestRequest str
 
 type SignerRotationActivationAuditRetainedInventoryContinuityEntry struct {
 	SnapshotPath               string `json:"snapshot_path"`
+	SnapshotReceiptID          string `json:"snapshot_receipt_id,omitempty"`
 	Status                     string `json:"status"`
 	Verified                   bool   `json:"verified"`
 	VerificationReceiptID      string `json:"verification_receipt_id"`
@@ -631,26 +632,16 @@ type SignerRotationActivationAuditRetainedInventoryContinuityEntry struct {
 	LatestCurrentPolicyDigest  string `json:"latest_current_policy_digest,omitempty"`
 	VerifiedAt                 string `json:"verified_at"`
 	VerifiedBy                 string `json:"verified_by"`
-type SignerRotationActivationAuditRetainedInventoryContinuityEntry struct {
-	SnapshotReceiptID          string `json:"snapshot_receipt_id"`
-	PackageCount               int    `json:"package_count"`
-	VerifiedCount              int    `json:"verified_count"`
-	LatestCurrentPolicyVersion string `json:"latest_current_policy_version"`
-	LatestCurrentPolicyDigest  string `json:"latest_current_policy_digest"`
-	Status                     string `json:"status"`
 }
 
 type SignerRotationActivationAuditRetainedInventoryContinuityManifest struct {
 	Version                    string                                                          `json:"version"`
 	Status                     string                                                          `json:"status"`
+	ManifestID                 string                                                          `json:"manifest_id,omitempty"`
 	SnapshotCount              int                                                             `json:"snapshot_count"`
 	VerifiedSnapshotCount      int                                                             `json:"verified_snapshot_count"`
 	ChainID                    string                                                          `json:"chain_id"`
 	PolicyPath                 string                                                          `json:"policy_path"`
-	ManifestID                 string                                                          `json:"manifest_id,omitempty"`
-	ChainID                    string                                                          `json:"chain_id"`
-	PolicyPath                 string                                                          `json:"policy_path"`
-	SnapshotCount              int                                                             `json:"snapshot_count"`
 	LatestCurrentPolicyVersion string                                                          `json:"latest_current_policy_version,omitempty"`
 	LatestCurrentPolicyDigest  string                                                          `json:"latest_current_policy_digest,omitempty"`
 	Entries                    []SignerRotationActivationAuditRetainedInventoryContinuityEntry `json:"entries"`
@@ -3481,11 +3472,6 @@ func BuildSignerRotationActivationAuditRetainedInventoryContinuityManifest(
 ) (SignerRotationActivationAuditRetainedInventoryContinuityManifest, error) {
 	if len(request.Snapshots) == 0 {
 		return SignerRotationActivationAuditRetainedInventoryContinuityManifest{}, fmt.Errorf("retained inventory continuity manifest requires at least one inventory snapshot")
-func BuildSignerRotationActivationAuditRetainedInventoryContinuityManifest(
-	request SignerRotationActivationAuditRetainedInventoryContinuityRequest,
-) (SignerRotationActivationAuditRetainedInventoryContinuityManifest, error) {
-	if len(request.Snapshots) == 0 {
-		return SignerRotationActivationAuditRetainedInventoryContinuityManifest{}, fmt.Errorf("continuity manifest requires at least one retained inventory snapshot")
 	}
 	manifest := SignerRotationActivationAuditRetainedInventoryContinuityManifest{
 		Version: "1.0.0",
@@ -3684,6 +3670,29 @@ func BuildSignerRotationActivationAuditRetainedInventoryContinuityManifest(
 	manifest.SnapshotCount = len(manifest.Entries)
 	if len(manifest.Entries) > 0 {
 		latest := manifest.Entries[len(manifest.Entries)-1]
+		manifest.LatestCurrentPolicyVersion = latest.LatestCurrentPolicyVersion
+		manifest.LatestCurrentPolicyDigest = latest.LatestCurrentPolicyDigest
+	}
+	if len(manifest.Issues) > 0 {
+		manifest.Status = "invalid"
+		return manifest, nil
+	}
+	manifest.Status = "continuous"
+	return manifest, nil
+}
+
+func BuildSignerRotationActivationAuditRetainedInventorySnapshotContinuityManifest(
+	request SignerRotationActivationAuditRetainedInventoryContinuityRequest,
+) (SignerRotationActivationAuditRetainedInventoryContinuityManifest, error) {
+	if len(request.Snapshots) == 0 {
+		return SignerRotationActivationAuditRetainedInventoryContinuityManifest{}, fmt.Errorf("continuity manifest requires at least one retained inventory snapshot")
+	}
+	manifest := SignerRotationActivationAuditRetainedInventoryContinuityManifest{
+		Version: "1.0.0",
+		Status:  "continuous",
+		Entries: []SignerRotationActivationAuditRetainedInventoryContinuityEntry{},
+		Issues:  []string{},
+	}
 	seenReceiptIDs := make(map[string]int, len(request.Snapshots))
 	manifestReceiptValues := make([]string, 0, len(request.Snapshots))
 	for idx, snapshot := range request.Snapshots {
