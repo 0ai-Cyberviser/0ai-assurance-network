@@ -1181,6 +1181,96 @@ func ensureReceiptMatchesBundle(bundle Bundle, receipt SignerRotationReceiptOutp
 	return expected, receiptDigest, nil
 }
 
+// signerRotationActivationPlanVersion is the plan version emitted by
+// SignerRotationActivation and bound into every verification-receipt HMAC.
+const signerRotationActivationPlanVersion = "1.0.0"
+
+func digestEqual(a string, b string) bool {
+	return hmac.Equal([]byte(a), []byte(b))
+}
+
+// verifySignerRotationVerificationSignature recomputes the verification-receipt
+// HMAC with the signing key held in policy and compares it in constant time.
+// It also checks the signature envelope fields that SignerRotationVerify derives
+// deterministically (format, signed_at, expires_at) and the signer actor binding.
+func verifySignerRotationVerificationSignature(
+	policy CheckpointSignerPolicyOutput,
+	chainID string,
+	receiptID string,
+	activationPlanDigest string,
+	policyDigest string,
+	policyPath string,
+	targetPolicyVersion string,
+	signerID string,
+	keyID string,
+	actorID string,
+	verifiedAtText string,
+	signature SignerRotationVerificationSignature,
+) error {
+	signer, exists := policySignerByID(policy, signerID)
+	if !exists {
+		return fmt.Errorf("verification signer %s is not present in the applied checkpoint signer policy", signerID)
+	}
+	if signer.KeyID != keyID {
+		return fmt.Errorf("verification signer %s key_id mismatch", signerID)
+	}
+	if strings.TrimSpace(signer.SharedSecret) == "" {
+		return fmt.Errorf("verification signer %s shared_secret must be set", signerID)
+	}
+	if actorID != signer.ActorID {
+		return fmt.Errorf("verification signer %s actor_id mismatch", signerID)
+	}
+	if signature.Format != policy.SignatureFormat {
+		return fmt.Errorf("verification signature format mismatch")
+	}
+	verifiedAt, err := parseRFC3339(verifiedAtText, "verification verified_at")
+	if err != nil {
+		return err
+	}
+	signedAt, err := parseRFC3339(signature.SignedAt, "verification signature signed_at")
+	if err != nil {
+		return err
+	}
+	if !signedAt.Equal(verifiedAt) {
+		return fmt.Errorf("verification signature signed_at must equal verified_at")
+	}
+	expiresAt, err := parseRFC3339(signature.ExpiresAt, "verification signature expires_at")
+	if err != nil {
+		return err
+	}
+	rotateBy, err := parseRFC3339(signer.RotateBy, "verification signer rotate_by")
+	if err != nil {
+		return err
+	}
+	if policy.MaximumSignatureValidity <= 0 {
+		return fmt.Errorf("checkpoint signer validity window must be positive")
+	}
+	expectedExpiry := signerRotationVerificationExpiry(rotateBy, verifiedAt, policy.MaximumSignatureValidity)
+	if !expiresAt.Equal(expectedExpiry) {
+		return fmt.Errorf("verification signature expires_at mismatch")
+	}
+	message := joinStrings([]string{
+		"0ai-assurance-network/signer-rotation-verification/v1",
+		signerRotationActivationPlanVersion,
+		chainID,
+		receiptID,
+		activationPlanDigest,
+		policyDigest,
+		policyPath,
+		targetPolicyVersion,
+		signerID,
+		keyID,
+		verifiedAt.UTC().Format(time.RFC3339),
+	}, "\n")
+	mac := hmac.New(sha256.New, []byte(signer.SharedSecret))
+	mac.Write([]byte(message))
+	expectedValue := hex.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(expectedValue), []byte(signature.Value)) {
+		return fmt.Errorf("verification signature verification failed")
+	}
+	return nil
+}
+
 func bytesEqual(a []byte, b []byte) bool {
 	if len(a) != len(b) {
 		return false
@@ -2314,6 +2404,29 @@ func SignerRotationActivationAuditAppend(
 	if strings.TrimSpace(request.VerificationReceipt.Signature.Value) == "" {
 		return SignerRotationActivationAuditAppendResult{}, fmt.Errorf("activation audit verification signature must be set")
 	}
+	appliedPolicyDigest, err := checkpointSignerPolicyDigest(request.ApplyResult.AppliedPolicy)
+	if err != nil {
+		return SignerRotationActivationAuditAppendResult{}, err
+	}
+	if !digestEqual(appliedPolicyDigest, request.ApplyResult.AppliedPolicyDigest) {
+		return SignerRotationActivationAuditAppendResult{}, fmt.Errorf("activation audit applied policy digest does not match applied policy")
+	}
+	if err := verifySignerRotationVerificationSignature(
+		request.ApplyResult.AppliedPolicy,
+		request.VerificationReceipt.ChainID,
+		request.VerificationReceipt.ReceiptID,
+		request.VerificationReceipt.ActivationPlanDigest,
+		request.VerificationReceipt.PolicyDigest,
+		request.VerificationReceipt.PolicyPath,
+		request.VerificationReceipt.TargetPolicyVersion,
+		request.VerificationReceipt.SignerID,
+		request.VerificationReceipt.KeyID,
+		request.VerificationReceipt.ActorID,
+		request.VerificationReceipt.VerifiedAt,
+		request.VerificationReceipt.Signature,
+	); err != nil {
+		return SignerRotationActivationAuditAppendResult{}, fmt.Errorf("activation audit %w", err)
+	}
 	effectiveAt, err := parseRFC3339(request.ApplyResult.AppliedAtEffect, "activation audit effective_at")
 	if err != nil {
 		return SignerRotationActivationAuditAppendResult{}, err
@@ -2377,6 +2490,27 @@ func SignerRotationActivationAuditAppend(
 		}
 		if entryVerifiedAt.Before(entryEffectiveAt) {
 			return SignerRotationActivationAuditAppendResult{}, fmt.Errorf("activation audit ledger entry verified_at must be on or after effective_at")
+		}
+		// Re-verify an existing entry only when it claims the policy being applied
+		// now, because that is the policy whose signing key is available here.
+		// Earlier rotations may have been signed by keys that are no longer present.
+		if digestEqual(entry.AppliedPolicyDigest, appliedPolicyDigest) {
+			if err := verifySignerRotationVerificationSignature(
+				request.ApplyResult.AppliedPolicy,
+				entry.ChainID,
+				entry.ReceiptID,
+				entry.ActivationPlanDigest,
+				entry.AppliedPolicyDigest,
+				entry.PolicyPath,
+				entry.TargetPolicyVersion,
+				entry.SignerID,
+				entry.KeyID,
+				entry.ActorID,
+				entry.VerifiedAt,
+				entry.Signature,
+			); err != nil {
+				return SignerRotationActivationAuditAppendResult{}, fmt.Errorf("activation audit ledger entry %s %w", entry.ReceiptID, err)
+			}
 		}
 		if entryEffectiveAt.After(lastEffectiveAt) {
 			lastEffectiveAt = entryEffectiveAt
@@ -2513,6 +2647,26 @@ func SignerRotationActivationAuditReconcile(
 		}
 		if !lastVerifiedAt.IsZero() && !verifiedAt.After(lastVerifiedAt) {
 			report.Issues = append(report.Issues, "activation audit ledger verified_at is not strictly increasing")
+		}
+		if strings.TrimSpace(entry.Signature.SignatureID) == "" || strings.TrimSpace(entry.Signature.Value) == "" {
+			report.Issues = append(report.Issues, fmt.Sprintf("activation audit entry %s verification signature mismatch: signature metadata is missing", entry.ReceiptID))
+		} else if digestEqual(entry.AppliedPolicyDigest, policyDigest) {
+			if err := verifySignerRotationVerificationSignature(
+				request.Policy,
+				entry.ChainID,
+				entry.ReceiptID,
+				entry.ActivationPlanDigest,
+				entry.AppliedPolicyDigest,
+				entry.PolicyPath,
+				entry.TargetPolicyVersion,
+				entry.SignerID,
+				entry.KeyID,
+				entry.ActorID,
+				entry.VerifiedAt,
+				entry.Signature,
+			); err != nil {
+				report.Issues = append(report.Issues, fmt.Sprintf("activation audit entry %s verification signature mismatch: %s", entry.ReceiptID, err.Error()))
+			}
 		}
 		lastEffectiveAt = effectiveAt
 		lastVerifiedAt = verifiedAt
