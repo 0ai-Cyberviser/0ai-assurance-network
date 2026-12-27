@@ -1,0 +1,433 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/0ai-Cyberviser/0ai-assurance-network/internal/chain"
+)
+
+func runKeys(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: 0aid keys <new|show> [flags]")
+	}
+	switch args[0] {
+	case "new":
+		fs := flag.NewFlagSet("keys new", flag.ContinueOnError)
+		name := fs.String("name", "operator", "key label")
+		out := fs.String("out", "", "path to save key json (0600)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		kp, err := chain.GenerateKeyPair(*name)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(*out) != "" {
+			clean := filepath.Clean(*out)
+			if err := chain.SaveKeyFile(clean, kp); err != nil {
+				return err
+			}
+			return printJSON(map[string]any{
+				"name":       kp.Name,
+				"address":    kp.Address,
+				"public_key": kp.PubKeyHex(),
+				"key_file":   clean,
+			})
+		}
+		return printJSON(kp.ToKeyFile())
+
+	case "show":
+		fs := flag.NewFlagSet("keys show", flag.ContinueOnError)
+		keyPath := fs.String("key", "", "path to key json file")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*keyPath) == "" {
+			return errors.New("keys show requires --key")
+		}
+		kp, err := chain.LoadKeyFile(*keyPath)
+		if err != nil {
+			return err
+		}
+		return printJSON(map[string]any{
+			"name":       kp.Name,
+			"address":    kp.Address,
+			"public_key": kp.PubKeyHex(),
+		})
+
+	default:
+		return errors.New("usage: 0aid keys <new|show> [flags]")
+	}
+}
+
+func runNode(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: 0aid node <init|start|status|verify> [flags]")
+	}
+	switch args[0] {
+	case "init":
+		fs := flag.NewFlagSet("node init", flag.ContinueOnError)
+		home := fs.String("home", "", "chain data directory")
+		root := fs.String("root", "", "optional repository root containing config/genesis and config/network-topology.json")
+		chainID := fs.String("chain-id", "", "override chain ID")
+		moniker := fs.String("moniker", "validator-1", "validator moniker")
+		initialBalance := fs.Uint64("initial-balance", chain.DefaultInitialBalance, "initial proposer balance in base denom")
+		keyPath := fs.String("key", "", "optional existing Ed25519 key file for proposer")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*home) == "" {
+			return errors.New("node init requires --home")
+		}
+		var kp chain.KeyPair
+		var err error
+		if strings.TrimSpace(*keyPath) != "" {
+			kp, err = chain.LoadKeyFile(*keyPath)
+		} else {
+			kp, err = chain.GenerateKeyPair(*moniker)
+		}
+		if err != nil {
+			return err
+		}
+		genesis, err := chain.BuildGenesisFromProject(*root, kp, *moniker, *chainID, *initialBalance)
+		if err != nil {
+			return err
+		}
+		st, _, genBlock, err := chain.InitStore(*home, genesis, kp)
+		if err != nil {
+			return err
+		}
+		return printJSON(map[string]any{
+			"initialized":     true,
+			"home":            st.Home,
+			"chain_id":        genesis.ChainID,
+			"base_denom":      genesis.BaseDenom,
+			"proposer":        kp.Address,
+			"node_key_path":   st.NodeKeyPath(),
+			"genesis_path":    st.GenesisPath(),
+			"genesis_hash":    genBlock.Hash,
+			"state_root":      genBlock.Header.StateRoot,
+			"initial_balance": *initialBalance,
+		})
+
+	case "start":
+		fs := flag.NewFlagSet("node start", flag.ContinueOnError)
+		home := fs.String("home", "", "chain data directory")
+		rpcAddr := fs.String("rpc-addr", "127.0.0.1:26657", "HTTP JSON-RPC listen address")
+		blockTime := fs.Duration("block-time", 2*time.Second, "block production interval (0 for on-demand only)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*home) == "" {
+			return errors.New("node start requires --home")
+		}
+		node, err := chain.OpenNode(*home)
+		if err != nil {
+			return err
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+
+		return node.Serve(ctx, *rpcAddr, *blockTime, func(addr net.Addr) {
+			st, _ := node.Status()
+			fmt.Fprintf(os.Stderr, "0aid node started: chain_id=%s height=%d rpc=http://%s proposer=%s\n",
+				st.ChainID, st.Height, addr.String(), st.Proposer)
+		})
+
+	case "status":
+		fs := flag.NewFlagSet("node status", flag.ContinueOnError)
+		home := fs.String("home", "", "chain data directory (offline status)")
+		rpc := fs.String("rpc", "", "live node RPC base URL (e.g. http://127.0.0.1:26657)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*rpc) != "" {
+			var status chain.NodeStatus
+			if err := rpcGetJSON(*rpc, "/status", &status); err != nil {
+				return err
+			}
+			return printJSON(status)
+		}
+		if strings.TrimSpace(*home) == "" {
+			return errors.New("node status requires --home or --rpc")
+		}
+		node, err := chain.OpenNode(*home)
+		if err != nil {
+			return err
+		}
+		status, err := node.Status()
+		if err != nil {
+			return err
+		}
+		return printJSON(status)
+
+	case "verify":
+		fs := flag.NewFlagSet("node verify", flag.ContinueOnError)
+		home := fs.String("home", "", "chain data directory")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*home) == "" {
+			return errors.New("node verify requires --home")
+		}
+		report, err := chain.VerifyChain(*home)
+		if err != nil {
+			return err
+		}
+		return printJSON(report)
+
+	default:
+		return errors.New("usage: 0aid node <init|start|status|verify> [flags]")
+	}
+}
+
+func runTx(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: 0aid tx <transfer|validator-update|gov-propose|gov-vote|gov-tally|attest> [flags]")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("tx "+sub, flag.ContinueOnError)
+	keyPath := fs.String("key", "", "sender Ed25519 key file path")
+	chainID := fs.String("chain-id", "", "chain ID (auto-detected when --rpc is set)")
+	nonceFlag := fs.Int64("nonce", -1, "sender account nonce (-1 auto-fetches from --rpc)")
+	fee := fs.Uint64("fee", 0, "transaction fee in base denom")
+	rpc := fs.String("rpc", "", "node RPC base URL to submit tx")
+	commit := fs.Bool("commit", false, "request immediate block commit on RPC submit")
+	out := fs.String("out", "", "optional path to write signed tx json")
+
+	var (
+		to             *string
+		amount         *uint64
+		memo           *string
+		valID          *string
+		moniker        *string
+		pubKey         *string
+		votingPower    *uint64
+		selfBond       *uint64
+		active         *bool
+		title          *string
+		description    *string
+		category       *string
+		house          *string
+		deposit        *uint64
+		proposalID     *uint64
+		option         *string
+		attestationID  *string
+		serviceID      *string
+		releaseVersion *string
+		artifactDigest *string
+		verdict        *string
+		notes          *string
+		bond           *uint64
+	)
+
+	switch sub {
+	case "transfer":
+		to = fs.String("to", "", "recipient 0ai1 address")
+		amount = fs.Uint64("amount", 0, "amount in base denom")
+		memo = fs.String("memo", "", "optional memo")
+	case "validator-update":
+		valID = fs.String("id", "", "validator ID")
+		moniker = fs.String("moniker", "", "validator moniker")
+		pubKey = fs.String("pub-key", "", "validator Ed25519 public key hex (defaults to sender pubkey)")
+		votingPower = fs.Uint64("voting-power", 10, "validator voting power")
+		selfBond = fs.Uint64("self-bond", chain.DefaultMinSelfBond, "validator self-bond in base denom")
+		active = fs.Bool("active", true, "validator active status")
+	case "gov-propose":
+		title = fs.String("title", "", "proposal title")
+		description = fs.String("description", "", "proposal description")
+		category = fs.String("category", "general", "proposal category")
+		house = fs.String("house", chain.HouseTokenHouse, "governance house (token_house|safety_council)")
+		deposit = fs.Uint64("deposit", chain.DefaultProposalBond, "proposal deposit in base denom")
+	case "gov-vote":
+		proposalID = fs.Uint64("proposal-id", 0, "proposal ID")
+		option = fs.String("option", "", "vote option (yes|no|abstain|veto)")
+		house = fs.String("house", "", "governance house (optional)")
+	case "gov-tally":
+		proposalID = fs.Uint64("proposal-id", 0, "proposal ID")
+	case "attest":
+		attestationID = fs.String("id", "", "unique attestation ID")
+		serviceID = fs.String("service", "", "governed service ID")
+		releaseVersion = fs.String("release", "", "release version")
+		artifactDigest = fs.String("digest", "", "artifact digest (e.g. sha256:...)")
+		verdict = fs.String("verdict", chain.VerdictPass, "attestation verdict (pass|fail|conditional)")
+		notes = fs.String("notes", "", "optional auditor notes")
+		bond = fs.Uint64("bond", chain.DefaultMinAuditorBond, "auditor bond in base denom")
+	default:
+		return errors.New("usage: 0aid tx <transfer|validator-update|gov-propose|gov-vote|gov-tally|attest> [flags]")
+	}
+
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*keyPath) == "" {
+		return fmt.Errorf("tx %s requires --key", sub)
+	}
+	kp, err := chain.LoadKeyFile(*keyPath)
+	if err != nil {
+		return err
+	}
+
+	resolvedChainID := strings.TrimSpace(*chainID)
+	var resolvedNonce uint64
+	if *nonceFlag >= 0 {
+		resolvedNonce = uint64(*nonceFlag)
+	} else if strings.TrimSpace(*rpc) != "" {
+		var acc chain.Account
+		if err := rpcGetJSON(*rpc, "/account?address="+url.QueryEscape(kp.Address), &acc); err != nil {
+			return fmt.Errorf("fetch sender nonce from rpc: %w", err)
+		}
+		resolvedNonce = acc.Nonce
+	}
+	if resolvedChainID == "" {
+		if strings.TrimSpace(*rpc) != "" {
+			var st chain.NodeStatus
+			if err := rpcGetJSON(*rpc, "/status", &st); err != nil {
+				return fmt.Errorf("fetch chain_id from rpc: %w", err)
+			}
+			resolvedChainID = st.ChainID
+		} else {
+			resolvedChainID = chain.DefaultChainID
+		}
+	}
+
+	var txType string
+	var payload any
+	switch sub {
+	case "transfer":
+		txType = chain.TxTypeTransfer
+		payload = chain.TransferPayload{To: *to, Amount: *amount, Memo: *memo}
+	case "validator-update":
+		txType = chain.TxTypeValidatorUpdate
+		payload = chain.ValidatorUpdatePayload{
+			ValidatorID: *valID,
+			Moniker:     *moniker,
+			PubKey:      *pubKey,
+			VotingPower: *votingPower,
+			SelfBond:    *selfBond,
+			Active:      *active,
+		}
+	case "gov-propose":
+		txType = chain.TxTypeGovPropose
+		payload = chain.GovProposePayload{
+			Title:       *title,
+			Description: *description,
+			Category:    *category,
+			House:       *house,
+			Deposit:     *deposit,
+		}
+	case "gov-vote":
+		txType = chain.TxTypeGovVote
+		payload = chain.GovVotePayload{
+			ProposalID: *proposalID,
+			Option:     *option,
+			House:      *house,
+		}
+	case "gov-tally":
+		txType = chain.TxTypeGovTally
+		payload = chain.GovTallyPayload{ProposalID: *proposalID}
+	case "attest":
+		txType = chain.TxTypeAttestationSubmit
+		payload = chain.AttestationSubmitPayload{
+			AttestationID:  *attestationID,
+			ServiceID:      *serviceID,
+			ReleaseVersion: *releaseVersion,
+			ArtifactDigest: *artifactDigest,
+			Verdict:        *verdict,
+			Notes:          *notes,
+			Bond:           *bond,
+		}
+	}
+
+	tx, err := chain.NewSignedTx(resolvedChainID, txType, resolvedNonce, *fee, payload, kp)
+	if err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(*out) != "" {
+		raw, err := json.MarshalIndent(tx, "", "  ")
+		if err != nil {
+			return err
+		}
+		raw = append(raw, '\n')
+		if err := os.WriteFile(filepath.Clean(*out), raw, 0o644); err != nil {
+			return err
+		}
+	}
+
+	if strings.TrimSpace(*rpc) != "" {
+		endpoint := "/tx"
+		if *commit {
+			endpoint = "/tx?commit=true"
+		}
+		var resp map[string]any
+		if err := rpcPostJSON(*rpc, endpoint, tx, &resp); err != nil {
+			return err
+		}
+		return printJSON(resp)
+	}
+	return printJSON(tx)
+}
+
+func rpcHTTPClient() *http.Client {
+	return &http.Client{Timeout: 15 * time.Second}
+}
+
+func rpcGetJSON(baseURL, path string, dest any) error {
+	endpoint := strings.TrimRight(strings.TrimSpace(baseURL), "/") + path
+	resp, err := rpcHTTPClient().Get(endpoint)
+	if err != nil {
+		return fmt.Errorf("rpc GET %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return fmt.Errorf("read rpc response: %w", err)
+	}
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("rpc GET %s failed (%d): %s", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if err := json.Unmarshal(body, dest); err != nil {
+		return fmt.Errorf("decode rpc response: %w", err)
+	}
+	return nil
+}
+
+func rpcPostJSON(baseURL, path string, payload any, dest any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	endpoint := strings.TrimRight(strings.TrimSpace(baseURL), "/") + path
+	resp, err := rpcHTTPClient().Post(endpoint, "application/json", bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("rpc POST %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return fmt.Errorf("read rpc response: %w", err)
+	}
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("rpc POST %s failed (%d): %s", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if err := json.Unmarshal(body, dest); err != nil {
+		return fmt.Errorf("decode rpc response: %w", err)
+	}
+	return nil
+}
