@@ -36,3 +36,8 @@ package-dir = { "" = "src" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+# Make the repo root importable so tests that import ``scripts.*`` collect under pytest.
+pythonpath = [".", "src"]
+testpaths = ["tests"]

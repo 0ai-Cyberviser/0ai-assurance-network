@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -39,6 +40,87 @@ class GitHubGraphQLError(Exception):
         messages = "; ".join(e.get("message", "") for e in errors)
         super().__init__(messages)
         self.errors = errors
+
+
+# ---------------------------------------------------------------------------
+# HTTP transport hardening
+# ---------------------------------------------------------------------------
+
+#: Default timeout (seconds) applied to every GitHub HTTP request so a stalled
+#: connection cannot hang the caller indefinitely.
+DEFAULT_TIMEOUT_SECONDS = 30.0
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    port = parts.port
+    if port is None:
+        port = {"https": 443, "http": 80}.get(scheme)
+    return scheme, (parts.hostname or "").lower(), port
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that never forwards credentials to a different origin.
+
+    ``urllib`` copies request headers, including ``Authorization``, onto the
+    redirected request even when the redirect points at another host.  This
+    handler strips ``Authorization`` whenever the scheme, host, or port
+    changes, and refuses redirects that downgrade from HTTPS to HTTP.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_origin = _origin(req.full_url)
+        new_origin = _origin(new_req.full_url)
+        if old_origin[0] == "https" and new_origin[0] != "https":
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                "refusing redirect from HTTPS to a non-HTTPS URL",
+                headers,
+                fp,
+            )
+        if new_origin != old_origin:
+            new_req.remove_header("Authorization")
+        return new_req
+
+
+_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
+_DEFAULT_URLOPEN = urllib.request.urlopen
+
+
+def _urlopen(req: urllib.request.Request, *, timeout: float = DEFAULT_TIMEOUT_SECONDS):
+    """Open *req* with a timeout and credential-safe redirect handling.
+
+    If ``urllib.request.urlopen`` has been replaced (as existing tests do with
+    ``unittest.mock.patch``), the replacement is called instead so those tests
+    keep working unchanged.
+    """
+    if urllib.request.urlopen is not _DEFAULT_URLOPEN:
+        return urllib.request.urlopen(req)
+    return _OPENER.open(req, timeout=timeout)
+
+
+def _quote_segment(value: Any, name: str) -> str:
+    """Percent-encode a single URL path segment supplied by the caller.
+
+    Rejects empty values and the dot segments ``.``/``..`` so caller-supplied
+    owner, repo, or identifier values cannot change the request path or add
+    query/fragment components.
+    """
+    text = str(value)
+    if text == "" or text in {".", ".."}:
+        raise ValueError(f"invalid GitHub {name}: {text!r}")
+    return urllib.parse.quote(text, safe="")
+
+
+def _network_error(exc: BaseException) -> GitHubAPIError:
+    reason = getattr(exc, "reason", exc)
+    return GitHubAPIError(0, f"GitHub request failed: {reason}")
 
 
 # ---------------------------------------------------------------------------
@@ -97,7 +179,7 @@ def _github_request(
         },
     )
     try:
-        with urllib.request.urlopen(req) as resp:
+        with _urlopen(req) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
         try:
@@ -106,6 +188,8 @@ def _github_request(
         except Exception:
             message = str(exc)
         raise GitHubAPIError(exc.code, message) from exc
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        raise _network_error(exc) from exc
 
 
 def _graphql_request(query: str, variables: dict, *, token: str) -> dict:
@@ -140,8 +224,13 @@ def _graphql_request(query: str, variables: dict, *, token: str) -> dict:
             "Content-Type": "application/json",
         },
     )
-    with urllib.request.urlopen(req) as resp:
-        result = json.loads(resp.read().decode())
+    try:
+        with _urlopen(req) as resp:
+            result = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        raise GitHubAPIError(exc.code, str(exc)) from exc
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        raise _network_error(exc) from exc
 
     if "errors" in result:
         raise GitHubGraphQLError(result["errors"])
@@ -217,8 +306,9 @@ class GitHubMCPConnector:
             - ``submitted_at`` — ISO 8601 timestamp string
         """
         url = (
-            f"{_GITHUB_API_BASE}/repos/{owner}/{repo}"
-            f"/pulls/{pull_number}/reviews"
+            f"{_GITHUB_API_BASE}/repos/{_quote_segment(owner, 'owner')}"
+            f"/{_quote_segment(repo, 'repo')}"
+            f"/pulls/{_quote_segment(pull_number, 'pull_number')}/reviews"
         )
         payload: dict[str, Any] = {}
         if body:
@@ -274,8 +364,10 @@ class GitHubMCPConnector:
             node_id = str(review_id)
         else:
             url = (
-                f"{_GITHUB_API_BASE}/repos/{owner}/{repo}"
-                f"/pulls/{pull_number}/reviews/{review_id}"
+                f"{_GITHUB_API_BASE}/repos/{_quote_segment(owner, 'owner')}"
+                f"/{_quote_segment(repo, 'repo')}"
+                f"/pulls/{_quote_segment(pull_number, 'pull_number')}"
+                f"/reviews/{_quote_segment(review_id, 'review_id')}"
             )
             raw = _github_request("GET", url, token=self._token)
             node_id = raw["node_id"]
