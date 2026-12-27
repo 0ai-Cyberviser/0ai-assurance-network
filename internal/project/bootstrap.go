@@ -9,17 +9,17 @@ import (
 )
 
 type DevelopmentIdentity struct {
-	Mode                string `json:"mode"`
-	Warning             string `json:"warning"`
-	ChainID             string `json:"chain_id"`
-	ValidatorID         string `json:"validator_id"`
-	Moniker             string `json:"moniker"`
-	NodeKeySeed         string `json:"node_key_seed"`
-	ConsensusKeySeed    string `json:"consensus_key_seed"`
-	PeerID              string `json:"peer_id"`
-	ConsensusPublicKey  string `json:"consensus_public_key"`
-	OperatorAddress     string `json:"operator_address"`
-	RewardAddress       string `json:"reward_address"`
+	Mode               string `json:"mode"`
+	Warning            string `json:"warning"`
+	ChainID            string `json:"chain_id"`
+	ValidatorID        string `json:"validator_id"`
+	Moniker            string `json:"moniker"`
+	NodeKeySeed        string `json:"node_key_seed"`
+	ConsensusKeySeed   string `json:"consensus_key_seed"`
+	PeerID             string `json:"peer_id"`
+	ConsensusPublicKey string `json:"consensus_public_key"`
+	OperatorAddress    string `json:"operator_address"`
+	RewardAddress      string `json:"reward_address"`
 }
 
 type NodeInitBundle struct {

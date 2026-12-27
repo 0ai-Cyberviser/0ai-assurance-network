@@ -1,0 +1,39 @@
+# Ruff configuration for 0ai-assurance-network.
+# Kept in .ruff.toml (not pyproject.toml) so it does not conflict with open PR #81.
+
+target-version = "py310"
+
+[lint]
+# Practical baseline built from Ruff's defaults (E4, E7, E9, F) plus the rule
+# families that the Wave 2 audit found in this repository.
+select = [
+  "E4", "E7", "E9", # pycodestyle errors
+  "F",              # Pyflakes
+  "I",              # isort
+  "B",              # flake8-bugbear
+  "BLE",            # blind except
+  "SIM",            # flake8-simplify
+  "UP",             # pyupgrade
+  "PLC0206",        # dict iteration via .items()
+  "EXE",            # executable shebang checks
+  "RUF100",         # unused noqa directives
+  "RUF012",         # mutable class defaults
+  "RUF059",         # unused unpacked variables
+]
+ignore = [
+  # Scripts and tests intentionally import project modules after adding src/
+  # to sys.path, so these E402 sites are expected.
+  "E402",
+]
+
+[lint.per-file-ignores]
+# Files owned by open PRs are left untouched so this branch merges cleanly
+# alongside them. Remove these entries once those PRs land.
+# TODO: remove once #79 merges
+"src/assurancectl/inference.py" = ["B023", "SIM114"]
+# TODO: remove once #79 merges
+"tests/test_launch_control_pack.py" = ["I001"]
+# TODO: remove once #81 merges
+"src/assurancectl/cli.py" = ["I001"]
+# TODO: remove once #81 merges
+"src/mcp_connectors/github.py" = ["BLE001", "I001"]

@@ -146,8 +146,7 @@ def infer_threat_detection(
         if rule_config.get("always_review"):
             security_signals.append(f"{rule_name}_requires_review")
 
-        if rule_config.get("check_dependency_audit"):
-            if not proposal.get("dependency_audit_completed"):
+        if rule_config.get("check_dependency_audit") and not proposal.get("dependency_audit_completed"):
                 score += int(threat_weights.get("unpatched_dependency", 15))
                 security_signals.append("unaudited_dependency")
                 rationale.append(

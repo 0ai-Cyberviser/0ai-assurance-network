@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Protocol
+from typing import Any, Protocol
 
 
 class InferenceModel(Protocol):
@@ -83,9 +82,8 @@ class ModelRegistry:
             return self.models[model_id]
 
         status = self.health_status.get(model_id)
-        if status and not status.is_available:
-            # Check if cooldown period has passed
-            if status.last_failure:
+        # Check if the cooldown period has passed for an unavailable model.
+        if status and not status.is_available and status.last_failure:
                 elapsed = (datetime.now(timezone.utc) - status.last_failure).total_seconds()
                 if elapsed < self._recovery_cooldown_seconds:
                     return None
@@ -117,7 +115,7 @@ class ModelRegistry:
                     status.last_failure = now
                 return False
 
-        except Exception:
+        except Exception:  # noqa: BLE001 - a health check that raises counts as unhealthy
             status.failure_count += 1
             status.last_check = now
             if status.failure_count >= self._failure_threshold:
@@ -138,8 +136,7 @@ class ModelRegistry:
         matching = []
         for model_id, model in self.models.items():
             metadata = model.get_metadata()
-            if capability in metadata.capabilities:
-                if self.get_model(model_id) is not None:
+            if capability in metadata.capabilities and self.get_model(model_id) is not None:
                     matching.append(model_id)
         return matching
 

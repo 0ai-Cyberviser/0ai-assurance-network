@@ -38,13 +38,13 @@ import sys
 import unittest
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from github_mcp.pull_requests import build_update_payload, is_cross_repo_pr, update_pull_request  # noqa: E402
-from assurancectl.github_mcp import (  # noqa: E402
+import mcp_connectors.github as gh_mod
+from assurancectl.github_mcp import (
     _ISSUE_COMMENT_REACTIONS_PATH,
     _ISSUE_REACTIONS_PATH,
     _PR_REACTIONS_PATH,
@@ -53,8 +53,12 @@ from assurancectl.github_mcp import (  # noqa: E402
     get_issue_reactions,
     get_pr_reactions,
 )
-import mcp_connectors.github as gh_mod  # noqa: E402
-from mcp_connectors.github import (  # noqa: E402
+from github_mcp.pull_requests import (
+    build_update_payload,
+    is_cross_repo_pr,
+    update_pull_request,
+)
+from mcp_connectors.github import (
     GitHubAPIError,
     GitHubGraphQLError,
     GitHubMCPConnector,
@@ -519,11 +523,13 @@ class TestGithubRequest(unittest.TestCase):
             fp=None,
         )
         http_err.read = lambda: b'{"message": "Not Found"}'
-        with patch("urllib.request.urlopen", side_effect=http_err):
-            with self.assertRaises(GitHubAPIError) as ctx:
-                gh_mod._github_request(
-                    "GET", "https://api.github.com/test", token="tok"
-                )
+        with (
+            patch("urllib.request.urlopen", side_effect=http_err),
+            self.assertRaises(GitHubAPIError) as ctx,
+        ):
+            gh_mod._github_request(
+                "GET", "https://api.github.com/test", token="tok"
+            )
         self.assertEqual(ctx.exception.status_code, 404)
 
     def test_authorization_header_set(self) -> None:
@@ -561,9 +567,11 @@ class TestGraphqlRequest(unittest.TestCase):
         mock_resp = self._make_mock_response(
             {"errors": [{"message": "some graphql error"}]}
         )
-        with patch("urllib.request.urlopen", return_value=mock_resp):
-            with self.assertRaises(GitHubGraphQLError) as ctx:
-                gh_mod._graphql_request("{query}", {}, token="tok")
+        with (
+            patch("urllib.request.urlopen", return_value=mock_resp),
+            self.assertRaises(GitHubGraphQLError) as ctx,
+        ):
+            gh_mod._graphql_request("{query}", {}, token="tok")
         self.assertIn("some graphql error", str(ctx.exception))
 
 
@@ -573,7 +581,7 @@ class TestGraphqlRequest(unittest.TestCase):
 
 
 class TestAddReviewToPr(unittest.TestCase):
-    _RAW_REVIEW = {
+    _RAW_REVIEW: ClassVar[dict[str, Any]] = {
         "id": 4125974959,
         "node_id": "PRR_kwDOAbc123",
         "state": "APPROVED",
@@ -659,9 +667,8 @@ class TestAddReviewToPr(unittest.TestCase):
         with patch(
             "mcp_connectors.github._github_request",
             side_effect=GitHubAPIError(422, '{"message":"Validation Failed"}'),
-        ): 
-            with self.assertRaises(GitHubAPIError) as ctx:
-                connector.add_review_to_pr(owner="owner", repo="repo", pull_number=1)
+        ), self.assertRaises(GitHubAPIError) as ctx:
+            connector.add_review_to_pr(owner="owner", repo="repo", pull_number=1)
         self.assertEqual(ctx.exception.status_code, 422)
 
 
@@ -733,7 +740,7 @@ class TestDismissPullRequestReview(unittest.TestCase):
             )
         mock_rest.assert_not_called()
         mock_gql.assert_called_once()
-        args, kwargs = mock_gql.call_args
+        args, _kwargs = mock_gql.call_args
         self.assertEqual(args[1]["reviewId"], NODE_REVIEW_ID)
         self.assertEqual(result["state"], "DISMISSED")
 
@@ -775,15 +782,17 @@ class TestDismissPullRequestReview(unittest.TestCase):
 
     def test_graphql_error_propagates(self) -> None:
         connector = _make_connector()
-        with patch(
-            "mcp_connectors.github._graphql_request",
-            side_effect=GitHubGraphQLError([{"message": "Could not resolve to a node"}]),
+        with (
+            patch(
+                "mcp_connectors.github._graphql_request",
+                side_effect=GitHubGraphQLError([{"message": "Could not resolve to a node"}]),
+            ),
+            self.assertRaises(GitHubGraphQLError) as ctx,
         ):
-            with self.assertRaises(GitHubGraphQLError) as ctx:
-                connector.dismiss_pull_request_review(
-                    owner="owner", repo="repo", pull_number=1,
-                    review_id=NODE_REVIEW_ID, message="Should fail."
-                )
+            connector.dismiss_pull_request_review(
+                owner="owner", repo="repo", pull_number=1,
+                review_id=NODE_REVIEW_ID, message="Should fail."
+            )
         self.assertIn("Could not resolve to a node", str(ctx.exception))
 
     def test_rest_lookup_failure_propagates_on_numeric_id(self) -> None:
@@ -791,12 +800,11 @@ class TestDismissPullRequestReview(unittest.TestCase):
         with patch(
             "mcp_connectors.github._github_request",
             side_effect=GitHubAPIError(404, '{"message":"Not Found"}'),
-        ):
-            with self.assertRaises(GitHubAPIError) as ctx:
-                connector.dismiss_pull_request_review(
-                    owner="owner", repo="repo", pull_number=1,
-                    review_id=NUMERIC_REVIEW_ID, message="Should fail."
-                )
+        ), self.assertRaises(GitHubAPIError) as ctx:
+            connector.dismiss_pull_request_review(
+                owner="owner", repo="repo", pull_number=1,
+                review_id=NUMERIC_REVIEW_ID, message="Should fail."
+            )
         self.assertEqual(ctx.exception.status_code, 404)
 
 

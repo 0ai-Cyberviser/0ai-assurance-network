@@ -9,7 +9,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PYTHONPATH = str(PROJECT_ROOT / "src")
 
@@ -192,7 +191,7 @@ class AssuranceCtlTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             payload = json.loads(result.stdout)
             self.assertEqual(payload["status"], "not_ready")
-            self.assertTrue(any("missing threat model" == item for item in payload["blockers"]))
+            self.assertTrue(any(item == "missing threat model" for item in payload["blockers"]))
 
     def test_validate_fails_when_identity_binding_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

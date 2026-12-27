@@ -13,7 +13,6 @@ from __future__ import annotations
 
 from typing import Any
 
-
 # All valid GitHub pull-request review states.
 # "COMMENTED" must be included; omitting it caused list_pull_request_reviews
 # to silently drop reviews submitted with action=COMMENT (Defect #33).
