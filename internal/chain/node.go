@@ -45,13 +45,14 @@ type NodeStatus struct {
 
 // ServeOptions configures the RPC server, optional dedicated P2P server, peers/seeds, and block interval.
 type ServeOptions struct {
-	RPCAddr   string
-	P2PAddr   string
-	P2PURL    string
-	Peers     []string
-	Seeds     []string
-	BlockTime time.Duration
-	OnListen  func(rpcAddr net.Addr, p2pAddr net.Addr)
+	RPCAddr     string
+	P2PAddr     string
+	MetricsAddr string
+	P2PURL      string
+	Peers       []string
+	Seeds       []string
+	BlockTime   time.Duration
+	OnListen    func(rpcAddr net.Addr, p2pAddr net.Addr)
 }
 
 // Node runs the 0AI Assurance Network appchain engine, mempool, BFT block producer, P2P gossip, and HTTP RPC server.
@@ -60,7 +61,9 @@ type Node struct {
 	store       *Store
 	state       *ChainState
 	blocks      []Block
+	baseHeight  uint64
 	genesisHash string
+	startedAt   time.Time
 	proposer    KeyPair
 	mempool     []Transaction
 	memSet      map[string]struct{}
@@ -87,7 +90,9 @@ func OpenNode(home string) (*Node, error) {
 		store:       store,
 		state:       state,
 		blocks:      blocks,
-		genesisHash: blocks[0].Hash,
+		baseHeight:  blocks[0].Header.Height,
+		genesisHash: store.LoadGenesisHash(blocks),
+		startedAt:   time.Now().UTC(),
 		proposer:    proposer,
 		mempool:     make([]Transaction, 0),
 		memSet:      make(map[string]struct{}),
@@ -400,10 +405,14 @@ func (n *Node) TriggerBlockCommit(allowEmpty bool) (*Block, error) {
 func (n *Node) GetBlock(height uint64) (Block, bool) {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	if height >= uint64(len(n.blocks)) {
+	if height < n.baseHeight {
 		return Block{}, false
 	}
-	return n.blocks[height], true
+	idx := height - n.baseHeight
+	if idx >= uint64(len(n.blocks)) {
+		return Block{}, false
+	}
+	return n.blocks[idx], true
 }
 
 // StateSnapshot returns a deep copy of the current ChainState.
@@ -417,6 +426,87 @@ func (n *Node) StateSnapshot() *ChainState {
 func (n *Node) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
 	n.registerP2PRoutes(mux)
+	n.registerIndexerRoutes(mux)
+	mux.HandleFunc("/metrics", n.handleMetrics)
+
+	mux.HandleFunc("/genesis", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeRPCError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		g, err := n.store.LoadGenesis()
+		if err != nil {
+			writeRPCError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeRPCJSON(w, http.StatusOK, g)
+	})
+
+	mux.HandleFunc("/snapshots", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeRPCError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		metas, err := n.store.ListSnapshots()
+		if err != nil {
+			writeRPCError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeRPCJSON(w, http.StatusOK, map[string]any{"snapshots": metas})
+	})
+
+	mux.HandleFunc("/snapshot/create", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeRPCError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		snap, path, err := n.CreateAndSaveSnapshot()
+		if err != nil {
+			writeRPCError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeRPCJSON(w, http.StatusOK, map[string]any{
+			"created":       true,
+			"height":        snap.Height,
+			"block_hash":    snap.BlockHash,
+			"state_root":    snap.StateRoot,
+			"snapshot_hash": snap.SnapshotHash,
+			"signer":        snap.SignerAddress,
+			"path":          path,
+		})
+	})
+
+	mux.HandleFunc("/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeRPCError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		h, hasH, err := parseOptionalUint64(r.URL.Query().Get("height"))
+		if err != nil {
+			writeRPCError(w, http.StatusBadRequest, "invalid height")
+			return
+		}
+		var snap StateSnapshot
+		if hasH {
+			snap, err = n.store.LoadSnapshot(h)
+			if err != nil {
+				writeRPCError(w, http.StatusNotFound, fmt.Sprintf("snapshot at height %d not found", h))
+				return
+			}
+		} else {
+			metas, lerr := n.store.ListSnapshots()
+			if lerr != nil || len(metas) == 0 {
+				writeRPCError(w, http.StatusNotFound, "no snapshots available; call POST /snapshot/create first")
+				return
+			}
+			snap, err = n.store.LoadSnapshot(metas[len(metas)-1].Height)
+			if err != nil {
+				writeRPCError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+		writeRPCJSON(w, http.StatusOK, snap)
+	})
 
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -658,8 +748,8 @@ func (n *Node) HTTPHandler() http.Handler {
 				return
 			}
 			n.mu.RLock()
-			if loc, ok := n.txIndex[hash]; ok {
-				tx := n.blocks[loc.Height].Transactions[loc.Index]
+			if loc, ok := n.txIndex[hash]; ok && loc.Height >= n.baseHeight {
+				tx := n.blocks[loc.Height-n.baseHeight].Transactions[loc.Index]
 				n.mu.RUnlock()
 				writeRPCJSON(w, http.StatusOK, map[string]any{
 					"status":       "committed",
@@ -884,7 +974,27 @@ func (n *Node) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 		}
 	}
 
-	errCh := make(chan error, 2)
+	var metricsLn net.Listener
+	var metricsSrv *http.Server
+	if strings.TrimSpace(opts.MetricsAddr) != "" && opts.MetricsAddr != opts.RPCAddr {
+		metricsLn, err = net.Listen("tcp", opts.MetricsAddr)
+		if err != nil {
+			_ = rpcLn.Close()
+			if p2pLn != nil {
+				_ = p2pLn.Close()
+			}
+			return fmt.Errorf("listen metrics %s: %w", opts.MetricsAddr, err)
+		}
+		metricsSrv = &http.Server{
+			Handler:           n.MetricsHandler(),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+	}
+
+	errCh := make(chan error, 3)
 	go func() {
 		if err := rpcSrv.Serve(rpcLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
@@ -893,6 +1003,13 @@ func (n *Node) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 	if p2pSrv != nil {
 		go func() {
 			if err := p2pSrv.Serve(p2pLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+	}
+	if metricsSrv != nil {
+		go func() {
+			if err := metricsSrv.Serve(metricsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- err
 			}
 		}()
@@ -941,6 +1058,9 @@ func (n *Node) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 			_ = rpcSrv.Shutdown(shutdownCtx)
 			if p2pSrv != nil {
 				_ = p2pSrv.Shutdown(shutdownCtx)
+			}
+			if metricsSrv != nil {
+				_ = metricsSrv.Shutdown(shutdownCtx)
 			}
 			return nil
 		case err := <-errCh:

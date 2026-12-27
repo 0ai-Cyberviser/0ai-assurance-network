@@ -85,6 +85,66 @@ class ChainRPCClient:
     def verify(self) -> dict[str, Any]:
         return self._get("/verify")
 
+    def metrics(self) -> str:
+        url = f"{self.base_url}/metrics"
+        req = urllib.request.Request(url, method="GET", headers={"Accept": "text/plain"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+            raise ChainRPCError(f"GET /metrics failed ({exc.code}): {detail}", status_code=exc.code) from exc
+        except urllib.error.URLError as exc:
+            raise ChainRPCError(f"GET /metrics network error: {exc.reason}") from exc
+
+    def snapshots(self) -> dict[str, Any]:
+        return self._get("/snapshots")
+
+    def snapshot(self, height: int | None = None) -> dict[str, Any]:
+        return self._get("/snapshot", {"height": str(height)} if height is not None else None)
+
+    def index_txs(
+        self,
+        address: str | None = None,
+        tx_type: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        params = {"limit": str(limit), "offset": str(offset)}
+        if address:
+            params["address"] = address
+        if tx_type:
+            params["type"] = tx_type
+        return self._get("/indexer/txs", params)
+
+    def index_attestations(
+        self,
+        service_id: str | None = None,
+        artifact_digest: str | None = None,
+        auditor: str | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any]:
+        params = {
+            "service_id": service_id or "",
+            "artifact_digest": artifact_digest or "",
+            "auditor": auditor or "",
+            "status": status or "",
+        }
+        return self._get("/indexer/attestations", params)
+
+    def index_proposals(
+        self,
+        status: str | None = None,
+        action: str | None = None,
+        proposer: str | None = None,
+    ) -> dict[str, Any]:
+        params = {
+            "status": status or "",
+            "action": action or "",
+            "proposer": proposer or "",
+        }
+        return self._get("/indexer/proposals", params)
+
     def readiness(self) -> dict[str, Any]:
         """Aggregate live chain health, governance, registry, and cryptographic verification into a readiness report."""
         st = self.status()
@@ -131,7 +191,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--rpc", default="http://127.0.0.1:26657", help="Live 0aid RPC base URL")
     parser.add_argument("--timeout", type=float, default=10.0, help="HTTP request timeout in seconds")
-    parser.add_argument("--service-id", default=None, help="Optional service_id filter for services/releases")
+    parser.add_argument("--service-id", default=None, help="Optional service_id filter")
+    parser.add_argument("--address", default=None, help="Optional address filter for index-txs")
+    parser.add_argument("--tx-type", default=None, help="Optional tx type filter for index-txs")
+    parser.add_argument("--digest", default=None, help="Optional artifact_digest filter for index-attestations")
+    parser.add_argument("--auditor", default=None, help="Optional auditor address filter for index-attestations")
+    parser.add_argument("--status", default=None, help="Optional status filter for index-attestations/index-proposals")
+    parser.add_argument("--action", default=None, help="Optional action type filter for index-proposals")
+    parser.add_argument("--proposer", default=None, help="Optional proposer address filter for index-proposals")
+    parser.add_argument("--height", type=int, default=None, help="Optional snapshot height")
     parser.add_argument(
         "command",
         choices=[
@@ -147,15 +215,37 @@ def main(argv: list[str] | None = None) -> int:
             "attestations",
             "verify",
             "readiness",
+            "metrics",
+            "snapshots",
+            "snapshot",
+            "index-txs",
+            "index-attestations",
+            "index-proposals",
         ],
     )
     args = parser.parse_args(argv)
     try:
         client = ChainRPCClient(args.rpc, timeout=args.timeout)
+        if args.command == "metrics":
+            print(client.metrics(), end="")
+            return 0
         if args.command == "services":
             out = client.services(args.service_id)
         elif args.command == "releases":
             out = client.releases(args.service_id)
+        elif args.command == "snapshot":
+            out = client.snapshot(args.height)
+        elif args.command == "index-txs":
+            out = client.index_txs(address=args.address, tx_type=args.tx_type)
+        elif args.command == "index-attestations":
+            out = client.index_attestations(
+                service_id=args.service_id,
+                artifact_digest=args.digest,
+                auditor=args.auditor,
+                status=args.status,
+            )
+        elif args.command == "index-proposals":
+            out = client.index_proposals(status=args.status, action=args.action, proposer=args.proposer)
         else:
             out = getattr(client, args.command)()
     except (ChainRPCError, ValueError) as exc:

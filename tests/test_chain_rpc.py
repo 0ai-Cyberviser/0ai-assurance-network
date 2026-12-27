@@ -38,7 +38,20 @@ class _MockZeroAIDHandler(BaseHTTPRequestHandler):
             "/gov/signers": {"signer_epoch": 1, "active_signers": ["signer-a", "signer-b"]},
             "/attestations": {"attestations": [{"id": "att-1", "status": "finalized", "verdict": "pass"}]},
             "/verify": {"valid": True, "blocks_verified": 6, "transactions_total": 5},
+            "/snapshots": {"snapshots": [{"height": 5, "snapshot_hash": "snap5"}]},
+            "/snapshot": {"height": 5, "snapshot_hash": "snap5", "chain_id": "0ai-assurance-1"},
+            "/indexer/txs": {"total": 1, "txs": [{"tx_hash": "tx1", "type": "transfer"}]},
+            "/indexer/attestations": {"total": 1, "attestations": [{"id": "att-1", "status": "finalized"}]},
+            "/indexer/proposals": {"total": 1, "proposals": [{"id": 1, "status": "passed"}]},
         }
+        if parsed.path == "/metrics":
+            raw = b"# HELP zeroai_chain_height Height\n# TYPE zeroai_chain_height gauge\nzeroai_chain_height 5\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if parsed.path in routes:
             self._send(200, routes[parsed.path])
             return
@@ -110,6 +123,20 @@ class ChainRPCTests(unittest.TestCase):
             rc_err = main(["--rpc", self.base_url, "--service-id", "missing", "services"])
         self.assertEqual(rc_err, 1)
         self.assertIn("404", err.getvalue())
+
+    def test_metrics_snapshots_and_indexer(self) -> None:
+        client = ChainRPCClient(self.base_url)
+        self.assertIn("zeroai_chain_height 5", client.metrics())
+        self.assertEqual(len(client.snapshots()["snapshots"]), 1)
+        self.assertEqual(client.snapshot(5)["height"], 5)
+        self.assertEqual(client.index_txs(tx_type="transfer")["total"], 1)
+        self.assertEqual(client.index_attestations(status="finalized")["total"], 1)
+        self.assertEqual(client.index_proposals(status="passed")["total"], 1)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(main(["--rpc", self.base_url, "metrics"]), 0)
+        self.assertIn("zeroai_chain_height 5", out.getvalue())
 
 
 if __name__ == "__main__":
